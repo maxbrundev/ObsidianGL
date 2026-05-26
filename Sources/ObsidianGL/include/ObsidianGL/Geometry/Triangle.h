@@ -105,6 +105,7 @@ namespace ObsidianGL::Geometry
 		int64_t ComputeEdgeFunction(int32_t p_edgeDeltaX, int32_t p_edgeDeltaY, int32_t p_fixedPointX, int32_t p_fixedPointY, int32_t p_edgeOriginX, int32_t p_edgeOriginY, int64_t p_fillBias)
 		{
 			int64_t value = static_cast<int64_t>(p_edgeDeltaX) * (p_fixedPointY - p_edgeOriginY) - static_cast<int64_t>(p_edgeDeltaY) * (p_fixedPointX - p_edgeOriginX);
+
 			return (value + p_fillBias) >> SUBPIXEL_SHIFT;
 		}
 
@@ -186,16 +187,16 @@ namespace ObsidianGL::Geometry
 			int32_t edgeBCAtX = rowEdgeBC + p_startPixelX * p_setup.EdgeBCStepX;
 			int32_t edgeCAAtX = rowEdgeCA + p_startPixelX * p_setup.EdgeCAStepX;
 
-			__m256i vEdgeAB = _mm256_add_epi32(_mm256_set1_epi32(edgeABAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeABStepX));
-			__m256i vEdgeBC = _mm256_add_epi32(_mm256_set1_epi32(edgeBCAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeBCStepX));
-			__m256i vEdgeCA = _mm256_add_epi32(_mm256_set1_epi32(edgeCAAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeCAStepX));
+			__m256i edgeAB = _mm256_add_epi32(_mm256_set1_epi32(edgeABAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeABStepX));
+			__m256i edgeBC = _mm256_add_epi32(_mm256_set1_epi32(edgeBCAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeBCStepX));
+			__m256i edgeCA = _mm256_add_epi32(_mm256_set1_epi32(edgeCAAtX), _mm256_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeCAStepX));
 
-			__m256i orAll = _mm256_or_si256(_mm256_or_si256(vEdgeBC, vEdgeCA), vEdgeAB);
-			__m256i insideInt = _mm256_cmpgt_epi32(orAll, _mm256_set1_epi32(-1));
-			p_outInsideMask = _mm256_castsi256_ps(insideInt);
+			__m256i edgesOr = _mm256_or_si256(_mm256_or_si256(edgeBC, edgeCA), edgeAB);
+			__m256i insideMaskInt = _mm256_cmpgt_epi32(edgesOr, _mm256_set1_epi32(-1));
+			p_outInsideMask = _mm256_castsi256_ps(insideMaskInt);
 
-			__m256 weightA = _mm256_mul_ps(_mm256_cvtepi32_ps(vEdgeBC), p_setup.SIMDInvFixedDoubledArea);
-			__m256 weightB = _mm256_mul_ps(_mm256_cvtepi32_ps(vEdgeCA), p_setup.SIMDInvFixedDoubledArea);
+			__m256 weightA = _mm256_mul_ps(_mm256_cvtepi32_ps(edgeBC), p_setup.SIMDInvFixedDoubledArea);
+			__m256 weightB = _mm256_mul_ps(_mm256_cvtepi32_ps(edgeCA), p_setup.SIMDInvFixedDoubledArea);
 			__m256 weightC = _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_add_ps(weightA, weightB));
 
 			p_outWeightA = _mm256_blendv_ps(_mm256_set1_ps(-1.0f), weightA, p_outInsideMask);
@@ -264,27 +265,27 @@ namespace ObsidianGL::Geometry
 			int32_t edgeABAtX = rowEdgeAB + p_startPixelX * p_setup.EdgeABStepX;
 
 #ifdef OBSIDIAN_USE_SSE41
-			__m128i vEdgeBC = _mm_add_epi32(_mm_set1_epi32(edgeBCAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeBCStepX));
-			__m128i vEdgeCA = _mm_add_epi32(_mm_set1_epi32(edgeCAAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeCAStepX));
-			__m128i vEdgeAB = _mm_add_epi32(_mm_set1_epi32(edgeABAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeABStepX));
+			__m128i edgeBC = _mm_add_epi32(_mm_set1_epi32(edgeBCAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeBCStepX));
+			__m128i edgeCA = _mm_add_epi32(_mm_set1_epi32(edgeCAAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeCAStepX));
+			__m128i edgeAB = _mm_add_epi32(_mm_set1_epi32(edgeABAtX), _mm_mullo_epi32(PIXEL_OFFSETS, p_setup.SIMDEdgeABStepX));
 #else
 		
 			int32_t stepBC = p_setup.EdgeBCStepX;
 			int32_t stepCA = p_setup.EdgeCAStepX;
 			int32_t stepAB = p_setup.EdgeABStepX;
 
-			__m128i vEdgeBC = _mm_set_epi32(edgeBCAtX + 3 * stepBC, edgeBCAtX + 2 * stepBC, edgeBCAtX + stepBC, edgeBCAtX);
-			__m128i vEdgeCA = _mm_set_epi32(edgeCAAtX + 3 * stepCA, edgeCAAtX + 2 * stepCA, edgeCAAtX + stepCA, edgeCAAtX);
-			__m128i vEdgeAB = _mm_set_epi32(edgeABAtX + 3 * stepAB, edgeABAtX + 2 * stepAB, edgeABAtX + stepAB, edgeABAtX);
+			__m128i edgeBC = _mm_set_epi32(edgeBCAtX + 3 * stepBC, edgeBCAtX + 2 * stepBC, edgeBCAtX + stepBC, edgeBCAtX);
+			__m128i edgeCA = _mm_set_epi32(edgeCAAtX + 3 * stepCA, edgeCAAtX + 2 * stepCA, edgeCAAtX + stepCA, edgeCAAtX);
+			__m128i edgeAB = _mm_set_epi32(edgeABAtX + 3 * stepAB, edgeABAtX + 2 * stepAB, edgeABAtX + stepAB, edgeABAtX);
 #endif
 
-			__m128i orAll = _mm_or_si128(_mm_or_si128(vEdgeBC, vEdgeCA), vEdgeAB);
-			__m128i insideInt = _mm_cmpgt_epi32(orAll, _mm_set1_epi32(-1));
+			__m128i edgesOr = _mm_or_si128(_mm_or_si128(edgeBC, edgeCA), edgeAB);
+			__m128i insideMaskInt = _mm_cmpgt_epi32(edgesOr, _mm_set1_epi32(-1));
 
-			p_outInsideMask = _mm_castsi128_ps(insideInt);
+			p_outInsideMask = _mm_castsi128_ps(insideMaskInt);
 
-			__m128 weightA = _mm_mul_ps(_mm_cvtepi32_ps(vEdgeBC), p_setup.SIMDInvFixedDoubledArea);
-			__m128 weightB = _mm_mul_ps(_mm_cvtepi32_ps(vEdgeCA), p_setup.SIMDInvFixedDoubledArea);
+			__m128 weightA = _mm_mul_ps(_mm_cvtepi32_ps(edgeBC), p_setup.SIMDInvFixedDoubledArea);
+			__m128 weightB = _mm_mul_ps(_mm_cvtepi32_ps(edgeCA), p_setup.SIMDInvFixedDoubledArea);
 			__m128 weightC = _mm_sub_ps(_mm_set1_ps(1.0f), _mm_add_ps(weightA, weightB));
 
 #ifdef OBSIDIAN_USE_SSE41

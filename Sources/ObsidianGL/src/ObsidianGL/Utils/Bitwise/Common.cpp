@@ -19,6 +19,7 @@ uint32_t ObsidianGL::Utils::Bitwise::FloatToUint32(const float p_value)
 {
 	uint32_t bits;
 	std::memcpy(&bits, &p_value, sizeof(float));
+
 	return bits;
 }
 
@@ -26,5 +27,6 @@ float ObsidianGL::Utils::Bitwise::Uint32ToFloat(const uint32_t p_bits)
 {
 	float value;
 	std::memcpy(&value, &p_bits, sizeof(float));
+
 	return value;
 }

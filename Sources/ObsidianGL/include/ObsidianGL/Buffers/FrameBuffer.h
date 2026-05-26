@@ -69,8 +69,7 @@ namespace ObsidianGL::Buffers
 			Height(p_height),
 			Size(Width* Height),
 			Data(static_cast<T*>(ObsidianGL::Utils::Memory::AlignedAlloc(Size * sizeof(T), Alignment)))
-		{
-		}
+		{}
 
 		FrameBufferBase(const FrameBufferBase&) = delete;
 		FrameBufferBase& operator=(const FrameBufferBase&) = delete;
@@ -119,7 +118,6 @@ namespace ObsidianGL::Buffers
 				return Data[p_y * Width + p_x];
 			}
 
-			// T is Depth.
 			return Utils::Bitwise::Uint32ToFloat(reinterpret_cast<uint32_t*>(Data)[p_y * Width + p_x]);
 		}
 
@@ -138,8 +136,7 @@ namespace ObsidianGL::Buffers
 		uint32_t ClearColor = 0x000000FF;
 
 		FrameBuffer(uint32_t p_width, uint32_t p_height) : FrameBufferBase<RGBA8>(p_width, p_height)
-		{
-		}
+		{}
 
 		void SetClearColor(float p_r, float p_g, float p_b, float p_a)
 		{
@@ -176,8 +173,7 @@ namespace ObsidianGL::Buffers
 	struct FrameBuffer<Depth> : FrameBufferBase<Depth>
 	{
 		FrameBuffer(uint32_t p_width, uint32_t p_height) : FrameBufferBase<Depth>(p_width, p_height)
-		{
-		}
+		{}
 
 		void Clear()
 		{
@@ -204,4 +200,34 @@ namespace ObsidianGL::Buffers
 
 	using ColorBuffer = FrameBuffer<RGBA8>;
 	using DepthBuffer = FrameBuffer<Depth>;
+
+	struct Framebuffer
+	{
+		ColorBuffer ColorBuffer;
+		DepthBuffer DepthBuffer;
+
+		Framebuffer(uint32_t p_width, uint32_t p_height)
+			: ColorBuffer(p_width, p_height)
+			, DepthBuffer(p_width, p_height)
+		{}
+
+		Framebuffer(const Framebuffer&) = delete;
+		Framebuffer& operator=(const Framebuffer&) = delete;
+
+		uint32_t GetWidth() const { return ColorBuffer.Width; }
+		uint32_t GetHeight() const { return ColorBuffer.Height; }
+
+		void Clear(uint8_t p_flags)
+		{
+			if (p_flags & 0x01) ColorBuffer.Clear();
+
+			if (p_flags & 0x02) DepthBuffer.Clear();
+		}
+
+		void Resize(uint32_t p_width, uint32_t p_height)
+		{
+			ColorBuffer.Resize(p_width, p_height);
+			DepthBuffer.Resize(p_width, p_height);
+		}
+	};
 }

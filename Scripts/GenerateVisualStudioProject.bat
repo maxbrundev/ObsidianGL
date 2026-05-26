@@ -2,35 +2,19 @@
 
 cd /d %~dp0..
 
-set ARCHITECTURE=x64
-set BUILD_DIR=.build
+set VERSION=%1
+if "%VERSION%"=="" set VERSION=2026
 
-:menu
-echo.
-echo Select Visual Studio version:
-echo   [1] Visual Studio 2022
-echo   [2] Visual Studio 2024
-echo   [3] Visual Studio 2026
-echo   [0] Exit
-echo.
-set /p CHOICE="Enter choice: "
-
-if "%CHOICE%"=="1" set GENERATOR=Visual Studio 17 2022
-if "%CHOICE%"=="2" set GENERATOR=Visual Studio 18 2024
-if "%CHOICE%"=="3" set GENERATOR=Visual Studio 18 2026
-if "%CHOICE%"=="0" exit /b 0
+if "%VERSION%"=="2022" set GENERATOR=Visual Studio 17 2022
+if "%VERSION%"=="2024" set GENERATOR=Visual Studio 18 2024
+if "%VERSION%"=="2026" set GENERATOR=Visual Studio 18 2026
 
 if not defined GENERATOR (
-    echo.
-    echo Invalid choice, try again.
-    goto menu
+    echo Unsupported Visual Studio version: %VERSION%
+    echo Usage: %~nx0 [2022^|2024^|2026]
+    exit /b 1
 )
 
-echo.
-echo Generating with: %GENERATOR%
-echo.
-
-if not exist %BUILD_DIR% mkdir %BUILD_DIR%
-cmake -S . -B %BUILD_DIR% -G "%GENERATOR%" -A %ARCHITECTURE%
+cmake -S . -B .build -G "%GENERATOR%" -A x64
 
 pause

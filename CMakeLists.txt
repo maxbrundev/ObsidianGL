@@ -5,7 +5,8 @@ project(Obsidian LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(OBSIDIAN_USE_AVX2 "Enable AVX2 optimizations" ON)
+option(OBSIDIAN_USE_AVX2    "Enable AVX2 optimizations" ON)
+option(OBSIDIAN_USE_OPENGL "Use OpenGL GPU backend instead of ObsidianGL software rasterizer" OFF)
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
@@ -40,7 +41,12 @@ target_include_directories(glm INTERFACE ${CMAKE_SOURCE_DIR}/Dependencies/glm/in
 add_library(stb_image INTERFACE)
 target_include_directories(stb_image INTERFACE ${CMAKE_SOURCE_DIR}/Dependencies/stb_image/include)
 
+add_library(glad STATIC ${CMAKE_SOURCE_DIR}/Dependencies/glad/src/glad.c)
+target_include_directories(glad PUBLIC ${CMAKE_SOURCE_DIR}/Dependencies/glad/include)
+set_target_properties(glad PROPERTIES FOLDER "Dependencies")
+
 add_subdirectory(Sources/ObsidianGL ${CMAKE_SOURCE_DIR}/Sources/ObsidianGL)
 add_subdirectory(Sources/OnyxEngine ${CMAKE_SOURCE_DIR}/Sources/OnyxEngine)
+add_subdirectory(Sources/Game ${CMAKE_SOURCE_DIR}/Sources/Game)
 
-set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT OnyxEngine)
+set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT Game)

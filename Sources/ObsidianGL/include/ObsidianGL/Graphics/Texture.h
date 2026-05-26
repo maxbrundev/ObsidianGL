@@ -1,34 +1,19 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <cmath>
-#include <algorithm>
 #include <vector>
 
 #include "ObsidianGL/API/SIMDConfig.h"
+
+#include "ObsidianGL/Defines/Defines.h"
 
 #include "ObsidianGL/Utils/Memory/Common.h"
 
 namespace ObsidianGL::Graphics
 {
-	constexpr uint16_t OGL_TEXTURE_2D = 0x0DE1;
-
-	constexpr uint16_t OGL_TEXTURE_MAG_FILTER = 0x2800;
-	constexpr uint16_t OGL_TEXTURE_MIN_FILTER = 0x2801;
-	constexpr uint16_t OGL_TEXTURE_WRAP_S = 0x2802;
-	constexpr uint16_t OGL_TEXTURE_WRAP_T = 0x2803;
-
-	constexpr uint16_t OGL_NEAREST = 0x2600;
-	constexpr uint16_t OGL_LINEAR = 0x2601;
-
-	constexpr uint16_t OGL_REPEAT = 0x2901;
-	constexpr uint16_t OGL_CLAMP_TO_EDGE = 0x812F;
-
-	constexpr uint16_t OGL_RGB = 0x1907;
-	constexpr uint16_t OGL_RGBA = 0x1908;
-	constexpr uint16_t OGL_UNSIGNED_BYTE = 0x1401;
-
 	struct Texture
 	{
 		uint32_t* Data = nullptr;
@@ -407,7 +392,6 @@ namespace ObsidianGL::Graphics
 						}
 						else
 						{
-							// OGL_CLAMP_TO_EDGE
 							if (wrappedX < 0)
 							{
 								wrappedX = 0;
@@ -433,7 +417,6 @@ namespace ObsidianGL::Graphics
 						}
 						else
 						{
-							// OGL_CLAMP_TO_EDGE
 							if (wrappedY < 0)
 							{
 								wrappedY = 0;

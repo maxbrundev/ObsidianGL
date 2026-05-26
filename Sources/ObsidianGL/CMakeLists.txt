@@ -1,11 +1,12 @@
 ﻿project(ObsidianGL LANGUAGES CXX)
 
-file(GLOB_RECURSE OBSIDIAN_FILES CONFIGURE_DEPENDS
-    "src/*.cpp"
-    "include/*.h"
-)
+file(GLOB_RECURSE OBSIDIAN_SRC CONFIGURE_DEPENDS "src/*.cpp" "src/*.h")
+file(GLOB_RECURSE OBSIDIAN_INC CONFIGURE_DEPENDS "include/*.h")
 
-add_library(ObsidianGL SHARED ${OBSIDIAN_FILES})
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/src     PREFIX "src"     FILES ${OBSIDIAN_SRC})
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/include PREFIX "include" FILES ${OBSIDIAN_INC})
+
+add_library(ObsidianGL SHARED ${OBSIDIAN_SRC} ${OBSIDIAN_INC})
 
 target_compile_definitions(ObsidianGL PRIVATE OBSIDIANGL_BUILD)
 
