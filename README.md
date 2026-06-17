@@ -33,12 +33,12 @@ Windows (Visual Studio):
 ```bat
 Scripts\GenerateVisualStudioProject.bat
 ```
-Defaults to VS 2026. Pass `2022`, `2024`, or `2026` as an argument. Open `.build/Obsidian.sln` and build the `Game` project.
+Defaults to VS 2026. Pass `2022`, `2024`, or `2026` as an argument. Open `build/Obsidian.slnx` and build the `Game` project.
 
 Linux / macOS:
 ```bash
 ./Scripts/GenerateMakefile.sh
-cd .build && make -j
+cd build && make -j
 ```
 
 CMake options:

@@ -15,6 +15,6 @@ if not defined GENERATOR (
     exit /b 1
 )
 
-cmake -S . -B .build -G "%GENERATOR%" -A x64
+cmake -S . -B build -G "%GENERATOR%" -A x64
 
 pause

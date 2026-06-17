@@ -11,7 +11,6 @@ add_executable(Game main.cpp ${GAME_SRC} ${GAME_INC})
 
 set_target_properties(Game PROPERTIES
     FOLDER "Applications"
-    OBJECT_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/Bin-Int/Game
 )
 
 target_link_libraries(Game 

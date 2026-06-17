@@ -32,5 +32,4 @@ target_link_libraries(ObsidianGL
 set_target_properties(ObsidianGL PROPERTIES
     OUTPUT_NAME "ObsidianGL"
     FOLDER "Libraries"
-    OBJECT_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/Bin-Int/ObsidianGL
 )

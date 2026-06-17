@@ -16,7 +16,6 @@ endif()
 
 set_target_properties(OnyxEngine PROPERTIES
     FOLDER "Libraries"
-    OBJECT_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/Bin-Int/OnyxEngine
 )
 
 target_link_libraries(OnyxEngine

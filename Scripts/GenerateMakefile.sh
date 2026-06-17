@@ -2,4 +2,4 @@
 
 cd "$(dirname "$0")/.."
 
-cmake -S . -B .build -G "Unix Makefiles"
+cmake -S . -B build -G "Unix Makefiles"
