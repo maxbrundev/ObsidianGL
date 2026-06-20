@@ -34,6 +34,7 @@ namespace OnyxEngine::Rendering
 		void EndFrame() override;
 		void Draw(Data::PipelineState p_pso, const Entities::Drawable& p_drawable) override;
 
+		void DisplayCompose() const;
 		void DisplayPresent() const;
 		void DisplayClear() const;
 

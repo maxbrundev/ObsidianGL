@@ -17,6 +17,7 @@ namespace OnyxEngine::Context
 		~OpenGLDisplay() override;
 
 		void Clear() const override;
+		void Compose() const override;
 		void Present() const override;
 		void Resize(uint16_t p_width, uint16_t p_height) override;
 		void UpdateDisplayTexture(const void* p_data, uint32_t p_pitch) const override;

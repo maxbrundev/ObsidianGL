@@ -4,6 +4,8 @@
 
 #include "OnyxEngine/Context/OpenGLDisplay.h"
 #include "OnyxEngine/Tools/Globals/ServiceLocator.h"
+#include "OnyxEngine/UI/UIIL/SDL3GLBackend.h"
+#include "OnyxEngine/UI/UIIL/SDL3RendererBackend.h"
 
 OnyxEngine::Core::Context::Context(const OnyxEngine::Context::Settings::WindowSettings& p_windowSettings, const OnyxEngine::Context::Settings::SDLDriverSettings& p_driverSettings)
 {
@@ -45,4 +47,17 @@ OnyxEngine::Core::Context::Context(const OnyxEngine::Context::Settings::WindowSe
 	Tools::Globals::ServiceLocator::Provide(*Driver);
 	Tools::Globals::ServiceLocator::Provide(*ModelManager);
 	Tools::Globals::ServiceLocator::Provide(*TextureManager);
+
+	if constexpr (DefaultBackend == RHI::EBackendType::OpenGL)
+	{
+		UIManager = std::make_unique<UI::Core::UIManager>(
+			std::make_unique<UI::UIIL::SDL3GLBackend>(Window->GetSDLWindow()));
+	}
+	else
+	{
+		UIManager = std::make_unique<UI::Core::UIManager>(
+			std::make_unique<UI::UIIL::SDL3RendererBackend>(Window->GetSDLWindow(), SDLDriver->GetRenderer()));
+	}
+
+	UIManager->SetCanvas(Canvas);
 }

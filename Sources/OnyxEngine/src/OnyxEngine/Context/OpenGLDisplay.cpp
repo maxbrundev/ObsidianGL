@@ -31,6 +31,10 @@ void OnyxEngine::Context::OpenGLDisplay::Clear() const
 {
 }
 
+void OnyxEngine::Context::OpenGLDisplay::Compose() const
+{
+}
+
 void OnyxEngine::Context::OpenGLDisplay::Present() const
 {
 	SDL_GL_SwapWindow(m_window);

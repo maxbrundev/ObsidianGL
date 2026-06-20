@@ -73,6 +73,11 @@ void OnyxEngine::Rendering::Renderer::Draw(Data::PipelineState p_pso, const Enti
 	}
 }
 
+void OnyxEngine::Rendering::Renderer::DisplayCompose() const
+{
+	m_display.Compose();
+}
+
 void OnyxEngine::Rendering::Renderer::DisplayPresent() const
 {
 	m_display.Present();

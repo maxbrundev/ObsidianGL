@@ -28,7 +28,7 @@ void OnyxEngine::Context::SDLDisplay::Clear() const
 	m_driver.RenderClear();
 }
 
-void OnyxEngine::Context::SDLDisplay::Present() const
+void OnyxEngine::Context::SDLDisplay::Compose() const
 {
 	ObsidianGL::Present();
 
@@ -41,6 +41,10 @@ void OnyxEngine::Context::SDLDisplay::Present() const
 	}
 
 	m_driver.RenderCopy(m_displayTexture);
+}
+
+void OnyxEngine::Context::SDLDisplay::Present() const
+{
 	m_driver.RenderPresent();
 }
 

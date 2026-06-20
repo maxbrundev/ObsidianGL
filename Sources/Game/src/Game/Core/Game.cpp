@@ -107,6 +107,7 @@ void Game::Core::Game::Update(float p_deltaTime)
 
 void Game::Core::Game::PostUpdate()
 {
+	m_sceneRenderer.DisplayCompose();
 	m_sceneRenderer.DisplayPresent();
 	m_context.InputManager->Clear();
 }

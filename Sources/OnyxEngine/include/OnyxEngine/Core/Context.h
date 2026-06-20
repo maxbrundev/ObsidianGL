@@ -21,6 +21,9 @@
 
 #include "OnyxEngine/SceneSystem/SceneManager.h"
 
+#include "OnyxEngine/UI/Canvas.h"
+#include "OnyxEngine/UI/Core/UIManager.h"
+
 #include "OnyxEngine/API/Export.h"
 
 namespace OnyxEngine::Core
@@ -50,5 +53,8 @@ namespace OnyxEngine::Core
 		std::unique_ptr<Managers::TextureManager> TextureManager;
 
 		SceneSystem::SceneManager SceneManager;
+
+		UI::Canvas Canvas;
+		std::unique_ptr<UI::Core::UIManager> UIManager;
 	};
 }
