@@ -7,7 +7,7 @@
 #include <ObsidianGL/PipelineVertex.h>
 #include <ObsidianGL/Shading/Math.h>
 #include <ObsidianGL/Shading/Sampler.h>
-#include <ObsidianGL/Shading/Span.h>
+#include <span>
 
 #include <OnyxRendering/Resources/AProgram.h>
 #include <OnyxRendering/Data/EngineUBO.h>
@@ -61,7 +61,7 @@ namespace Game::Resources::Shaders
 		}
 
 		template<typename T>
-		static ObsidianGL::Shading::Vec4<T> Fragment(const Varyings<T>& p_in, const Uniforms& p_uniforms, const OnyxRendering::Data::EngineUBO& p_ubo, ObsidianGL::Shading::Span<glm::mat4> p_lights)
+		static ObsidianGL::Shading::Vec4<T> Fragment(const Varyings<T>& p_in, const Uniforms& p_uniforms, const OnyxRendering::Data::EngineUBO& p_ubo, std::span<const glm::mat4> p_lights)
 		{
 			using namespace ObsidianGL::Shading;
 
@@ -85,7 +85,7 @@ namespace Game::Resources::Shaders
 
 			Vec3<T> outgoingRadiance = Vec3<T>(T(0.0f));
 
-			for (size_t i = 0; i < p_lights.Size(); ++i)
+			for (size_t i = 0; i < p_lights.size(); ++i)
 			{
 				const glm::mat4& light = p_lights[i];
 

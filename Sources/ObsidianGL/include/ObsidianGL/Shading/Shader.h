@@ -1,13 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <type_traits>
 
 #include <glm/vec4.hpp>
 
 #include "ObsidianGL/PipelineVertex.h"
 #include "ObsidianGL/Shading/Math.h"
-#include "ObsidianGL/Shading/Span.h"
 
 namespace ObsidianGL::Shading
 {
@@ -61,7 +61,7 @@ namespace ObsidianGL::Shading
 					*static_cast<const VaryingsScalar*>(p_varyings),
 					*static_cast<const Uniforms*>(p_uniforms),
 					*static_cast<const UBO*>(p_ubo),
-					MakeSpan<SSBOElement>(p_ssbo, p_ssboCount));
+					std::span<const SSBOElement>(static_cast<const SSBOElement*>(p_ssbo), p_ssboCount));
 			}
 
 			p_outRGBA[0] = color.X;
@@ -87,7 +87,7 @@ namespace ObsidianGL::Shading
 					*static_cast<const VaryingsSimd*>(p_varyings),
 					*static_cast<const Uniforms*>(p_uniforms),
 					*static_cast<const UBO*>(p_ubo),
-					MakeSpan<SSBOElement>(p_ssbo, p_ssboCount));
+					std::span<const SSBOElement>(static_cast<const SSBOElement*>(p_ssbo), p_ssboCount));
 			}
 
 			p_outRGBA[0] = color.X;

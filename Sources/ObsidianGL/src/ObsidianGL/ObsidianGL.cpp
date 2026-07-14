@@ -26,7 +26,6 @@
 #include "ObsidianGL/BufferObject.h"
 #include "ObsidianGL/CommandBuffer.h"
 #include "ObsidianGL/Shading/Math.h"
-#include "ObsidianGL/Shading/Span.h"
 #include "ObsidianGL/Shading/Sampler.h"
 #include "ObsidianGL/Shading/Shader.h"
 #include "ObsidianGL/RenderTarget.h"
