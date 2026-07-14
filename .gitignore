@@ -5,10 +5,13 @@
 [Bb]uild/
 [Dd]ebug/
 [Rr]elease/
+[Rr]el[Ww]ith[Dd]eb[Ii]nfo/
+[Mm]in[Ss]ize[Rr]el/
 x64/
 x86/
 [Bb]in/
 [Oo]bj/
+*.dir/
 
 # =========================
 # CMake

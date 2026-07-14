@@ -6,7 +6,7 @@
 #include "Game/Core/Blocks/BlockFaces.h"
 #include "Game/Core/World/Settings/WorldSettings.h"
 
-static void PushQuad(std::vector<OnyxEngine::Geometry::Vertex>& p_verts, float p_tint, float p_alpha, const Game::Core::Atlas::AtlasTile& p_tile, float p_x0, float p_y0, float p_z0, float p_x1, float p_y1, float p_z1, float p_x2, float p_y2, float p_z2, float p_x3, float p_y3, float p_z3)
+static void PushQuad(std::vector<OnyxRendering::Geometry::Vertex>& p_verts, float p_tint, float p_alpha, const Game::Core::Atlas::AtlasTile& p_tile, float p_x0, float p_y0, float p_z0, float p_x1, float p_y1, float p_z1, float p_x2, float p_y2, float p_z2, float p_x3, float p_y3, float p_z3)
 {
 	const float u0 = p_tile.U0();
 	const float v0 = p_tile.V0();

@@ -67,6 +67,8 @@ namespace ObsidianGL::Geometry
 			return (p_edgeDeltaY > 0) || (p_edgeDeltaY == 0 && p_edgeDeltaX < 0);
 		}
 
+		Triangle() = default;
+
 		Triangle(const glm::vec2& p_screenVertexA, const glm::vec2& p_screenVertexB, const glm::vec2& p_screenVertexC)
 		{
 			FixedPointVertex0X = FloatToFixedPoint(p_screenVertexA.x);
@@ -102,14 +104,14 @@ namespace ObsidianGL::Geometry
 			BoundingBox.MaxY = FixedPointCeil(fixedMaxY);
 		}
 
-		int64_t ComputeEdgeFunction(int32_t p_edgeDeltaX, int32_t p_edgeDeltaY, int32_t p_fixedPointX, int32_t p_fixedPointY, int32_t p_edgeOriginX, int32_t p_edgeOriginY, int64_t p_fillBias)
+		int64_t ComputeEdgeFunction(int32_t p_edgeDeltaX, int32_t p_edgeDeltaY, int32_t p_fixedPointX, int32_t p_fixedPointY, int32_t p_edgeOriginX, int32_t p_edgeOriginY, int64_t p_fillBias) const
 		{
 			int64_t value = static_cast<int64_t>(p_edgeDeltaX) * (p_fixedPointY - p_edgeOriginY) - static_cast<int64_t>(p_edgeDeltaY) * (p_fixedPointX - p_edgeOriginX);
 
 			return (value + p_fillBias) >> SUBPIXEL_SHIFT;
 		}
 
-		bool ComputeBarycentricCoordinates(int32_t p_pixelX, int32_t p_pixelY, float& p_outWeightA, float& p_outWeightB, float& p_outWeightC)
+		bool ComputeBarycentricCoordinates(int32_t p_pixelX, int32_t p_pixelY, float& p_outWeightA, float& p_outWeightB, float& p_outWeightC) const
 		{
 			int32_t fixedPixelX = (p_pixelX << SUBPIXEL_SHIFT) + SUBPIXEL_SCALE_HALF;
 			int32_t fixedPixelY = (p_pixelY << SUBPIXEL_SHIFT) + SUBPIXEL_SCALE_HALF;

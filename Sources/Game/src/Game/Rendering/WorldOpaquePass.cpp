@@ -4,17 +4,17 @@
 
 #include <glm/glm.hpp>
 
-#include <ObsidianGL/FixedFunctionState.h>
 
-#include <OnyxEngine/Rendering/Renderer.h>
+#include <OnyxRendering/Core/Renderer.h>
+#include <OnyxCore/Rendering/SceneRenderer.h>
 
 #include "Game/Core/Chunks/ChunkKey.h"
 #include "Game/Core/Physics/RaycastHit.h"
 #include "Game/Core/World/Settings/WorldSettings.h"
 #include "Game/SceneSystem/WorldScene.h"
 
-Game::Rendering::WorldOpaquePass::WorldOpaquePass(OnyxEngine::Rendering::Renderer& p_renderer, WorldRenderContext& p_context)
-	: ARenderPass(p_renderer)
+Game::Rendering::WorldOpaquePass::WorldOpaquePass(OnyxRendering::Core::Renderer& p_renderer, WorldRenderContext& p_context)
+	: OnyxRendering::Core::ARenderPass(p_renderer)
 	, m_context(p_context)
 {
 }
@@ -23,13 +23,13 @@ void Game::Rendering::WorldOpaquePass::Initialize()
 {
 	m_opaqueState.DepthTest = true;
 	m_opaqueState.DepthWriting = true;
-	m_opaqueState.DepthFunc = OnyxEngine::Rendering::Settings::EComparaisonAlgorithm::LESS;
+	m_opaqueState.DepthFunc = OnyxRendering::Settings::EComparaisonAlgorithm::LESS;
 	m_opaqueState.Culling = true;
-	m_opaqueState.CullFace = OnyxEngine::Rendering::Settings::ECullFace::BACK;
-	m_opaqueState.FrontFace = OnyxEngine::Rendering::Settings::EFrontFace::CCW;
+	m_opaqueState.CullFace = OnyxRendering::Settings::ECullFace::BACK;
+	m_opaqueState.FrontFace = OnyxRendering::Settings::EFrontFace::CCW;
 	m_opaqueState.Blending = false;
 	m_opaqueState.AlphaTest = true;
-	m_opaqueState.AlphaFunc = OnyxEngine::Rendering::Settings::EComparaisonAlgorithm::GREATER_EQUAL;
+	m_opaqueState.AlphaFunc = OnyxRendering::Settings::EComparaisonAlgorithm::GREATER_EQUAL;
 	m_opaqueState.AlphaRef = 0.5f;
 
 	m_chunkRenderer.Initialize(m_renderer.GetDriver());
@@ -40,16 +40,16 @@ void Game::Rendering::WorldOpaquePass::Shutdown()
 	m_chunkRenderer.Shutdown();
 }
 
-void Game::Rendering::WorldOpaquePass::Draw(OnyxEngine::Rendering::Data::PipelineState, OnyxEngine::SceneSystem::AScene* p_scene)
+void Game::Rendering::WorldOpaquePass::Draw(OnyxRendering::Data::PipelineState)
 {
-	auto* worldScene = static_cast<Game::SceneSystem::WorldScene*>(p_scene);
+	auto* worldScene = static_cast<Game::SceneSystem::WorldScene*>(static_cast<OnyxCore::Rendering::SceneRenderer&>(m_renderer).GetSceneDescriptor().Scene);
 
 	if (!worldScene)
 	{
 		return;
 	}
 
-	OnyxEngine::Rendering::Driver& driver = m_renderer.GetDriver();
+	OnyxRendering::Driver& driver = m_renderer.GetDriver();
 	Core::World::World& world = worldScene->GetWorld();
 
 	const glm::vec3 cameraPosition = worldScene->GetCameraPosition();
@@ -71,19 +71,8 @@ void Game::Rendering::WorldOpaquePass::Draw(OnyxEngine::Rendering::Data::Pipelin
 	const glm::mat4 proj = worldScene->GetCamera()->GetProjectionMatrix();
 	const glm::mat4 viewProj = proj * view;
 
-	if (m_context.UseProgram)
-	{
-		m_chunkRenderer.GetTerrainShader()->Bind();
-		m_chunkRenderer.GetTerrainShader()->SetUniform("uMVP", viewProj);
-	}
-	else
-	{
-		driver.SetShader(0);
-		ObsidianGL::FixedFunctionState fixedFunction;
-		fixedFunction.ModelViewMatrix = glm::mat4(1.0f);
-		fixedFunction.ProjectionMatrix = viewProj;
-		driver.SetFixedFunction(fixedFunction);
-	}
+	m_chunkRenderer.GetTerrainShader()->Bind();
+	m_chunkRenderer.GetTerrainShader()->SetUniform("uMVP", viewProj);
 
 	const auto& frustum = m_context.GetActiveFrustum(worldScene->GetCamera()->GetFrustum());
 

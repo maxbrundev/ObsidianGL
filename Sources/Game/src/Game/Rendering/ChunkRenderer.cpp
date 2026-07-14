@@ -1,53 +1,54 @@
 #include "Game/Rendering/ChunkRenderer.h"
 
-#include <OnyxEngine/Debug/Logger.h>
-#include <OnyxEngine/RHI/EBackendType.h>
-#include <OnyxEngine/RHI/IndexBuffer.h>
-#include <OnyxEngine/RHI/VertexArray.h>
-#include <OnyxEngine/RHI/VertexBuffer.h>
-#include <OnyxEngine/Rendering/Settings/EAccessSpecifier.h>
-#include <OnyxEngine/Rendering/Settings/EPrimitiveMode.h>
-#include <OnyxEngine/Rendering/Settings/VertexAttribute.h>
-#include <OnyxEngine/Resources/Loaders/ShaderLoader.h>
-#include <OnyxEngine/Resources/Loaders/TextureLoader.h>
-#include <OnyxEngine/Resources/Shader.inl>
+#include <OnyxDebug/Logger.h>
+#include <OnyxRendering/RHI/EBackendType.h>
+#include <OnyxRendering/RHI/IndexBuffer.h>
+#include <OnyxRendering/RHI/VertexArray.h>
+#include <OnyxRendering/RHI/VertexBuffer.h>
+#include <OnyxRendering/Settings/EAccessSpecifier.h>
+#include <OnyxRendering/Settings/EPrimitiveMode.h>
+#include <OnyxRendering/Settings/VertexAttribute.h>
+#include <OnyxRendering/Resources/Shader.inl>
+
+#include <OnyxCore/Global/ServiceLocator.h>
+#include <OnyxCore/Managers/ShaderManager.h>
+#include <OnyxCore/Managers/TextureManager.h>
 
 #include "Game/Core/World/Settings/WorldSettings.h"
-#include "Game/Resources/Shaders/TerrainGLSLShader.h"
 #include "Game/Resources/Shaders/TerrainShader.h"
 
-static constexpr OnyxEngine::Rendering::Settings::VertexAttribute ChunkVertexLayout[] =
+static constexpr OnyxRendering::Settings::VertexAttribute ChunkVertexLayout[] =
 {
-	{ OnyxEngine::Rendering::Settings::EDataType::FLOAT, 3, false },
-	{ OnyxEngine::Rendering::Settings::EDataType::FLOAT, 4, false },
-	{ OnyxEngine::Rendering::Settings::EDataType::FLOAT, 3, false },
-	{ OnyxEngine::Rendering::Settings::EDataType::FLOAT, 2, false }
+	{ OnyxRendering::Settings::EDataType::FLOAT, 3, false },
+	{ OnyxRendering::Settings::EDataType::FLOAT, 4, false },
+	{ OnyxRendering::Settings::EDataType::FLOAT, 3, false },
+	{ OnyxRendering::Settings::EDataType::FLOAT, 2, false },
+	{ OnyxRendering::Settings::EDataType::FLOAT, 3, false }
 };
 
-void Game::Rendering::ChunkRenderer::Initialize(OnyxEngine::Rendering::Driver& p_driver)
+void Game::Rendering::ChunkRenderer::Initialize(OnyxRendering::Driver& p_driver)
 {
-	if constexpr (OnyxEngine::Rendering::Driver::GetBackend() == OnyxEngine::RHI::EBackendType::OpenGL)
+	if constexpr (OnyxRendering::Driver::GetBackend() == OnyxRendering::RHI::EBackendType::OpenGL)
 	{
-		auto* shader = OnyxEngine::Resources::Loaders::ShaderLoader::CreateFromSource(Game::Resources::Shaders::GetTerrainVertexSource(), Game::Resources::Shaders::GetTerrainFragmentSource());
+		m_terrainShader = OnyxCore::Global::ServiceLocator::Get<OnyxCore::Managers::ShaderManager>().LoadResource("Shaders/Terrain.glsl");
 
-		if (!shader)
+		if (!m_terrainShader)
 		{
 			ONYX_LOG_ERROR("ChunkRenderer: failed to compile terrain GLSL shader");
 		}
-
-		m_terrainShader.reset(shader);
 	}
 	else
 	{
-		m_terrainShader = std::make_unique<OnyxEngine::Resources::Shader<Game::Resources::Shaders::TerrainShader>>(p_driver);
+		m_terrainShader = OnyxCore::Global::ServiceLocator::Get<OnyxCore::Managers::ShaderManager>().CreateShader<Game::Resources::Shaders::TerrainShader>("Terrain");
 	}
 
-	m_atlasTexture = OnyxEngine::Resources::Loaders::TextureLoader::Create(
-		"terrain.png",
-		OnyxEngine::Rendering::Settings::ETextureFilteringMode::NEAREST_MIPMAP_LINEAR,
-		OnyxEngine::Rendering::Settings::ETextureFilteringMode::NEAREST,
-		OnyxEngine::Rendering::Settings::EWrapMode::CLAMP_TO_EDGE,
-		OnyxEngine::Rendering::Settings::EWrapMode::CLAMP_TO_EDGE,
+	m_atlasTexture = OnyxCore::Global::ServiceLocator::Get<OnyxCore::Managers::TextureManager>().LoadTexture(
+		"Textures/terrain.png",
+		OnyxRendering::Settings::ETextureFilteringMode::NEAREST_MIPMAP_LINEAR,
+		OnyxRendering::Settings::ETextureFilteringMode::NEAREST,
+		OnyxRendering::Settings::EWrapMode::CLAMP_TO_EDGE,
+		OnyxRendering::Settings::EWrapMode::CLAMP_TO_EDGE,
+		false,
 		true
 	);
 
@@ -59,11 +60,6 @@ void Game::Rendering::ChunkRenderer::Initialize(OnyxEngine::Rendering::Driver& p
 
 void Game::Rendering::ChunkRenderer::Shutdown()
 {
-	if (m_atlasTexture)
-	{
-		OnyxEngine::Resources::Loaders::TextureLoader::Destroy(m_atlasTexture);
-		m_atlasTexture = nullptr;
-	}
 }
 
 void Game::Rendering::ChunkRenderer::UploadChunkMesh(Game::Core::Chunks::Chunk& p_chunk, const Game::Core::Mesh::ChunkMeshData& p_meshData)
@@ -72,9 +68,14 @@ void Game::Rendering::ChunkRenderer::UploadChunkMesh(Game::Core::Chunks::Chunk& 
 	UploadBatch(p_chunk.WaterBatch, p_meshData.WaterVertices);
 }
 
-void Game::Rendering::ChunkRenderer::DrawOpaque(OnyxEngine::Rendering::Data::PipelineState p_pso, const std::unordered_map<Game::Core::Chunks::ChunkKey, Game::Core::Chunks::Chunk*, Game::Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxEngine::Data::Frustum& p_frustum, OnyxEngine::Rendering::Driver& p_driver)
+void Game::Rendering::ChunkRenderer::DrawOpaque(OnyxRendering::Data::PipelineState p_pipelineState, const std::unordered_map<Game::Core::Chunks::ChunkKey, Game::Core::Chunks::Chunk*, Game::Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxRendering::Data::Frustum& p_frustum, OnyxRendering::Driver& p_driver)
 {
 	m_atlasTexture->GetTexture().Bind(0);
+
+	if (m_terrainShader)
+	{
+		m_terrainShader->SetUniformInt("uDiffuse", 0);
+	}
 
 	for (int dx = -p_renderDistance; dx <= p_renderDistance; ++dx)
 	{
@@ -112,14 +113,19 @@ void Game::Rendering::ChunkRenderer::DrawOpaque(OnyxEngine::Rendering::Data::Pip
 				continue;
 			}
 
-			p_driver.Draw(p_pso, chunk->OpaqueBatch, OnyxEngine::Rendering::Settings::EPrimitiveMode::TRIANGLES);
+			p_driver.Draw(p_pipelineState, chunk->OpaqueBatch, OnyxRendering::Settings::EPrimitiveMode::TRIANGLES);
 		}
 	}
 }
 
-void Game::Rendering::ChunkRenderer::DrawWater(OnyxEngine::Rendering::Data::PipelineState p_pso, const std::unordered_map<Game::Core::Chunks::ChunkKey, Game::Core::Chunks::Chunk*, Game::Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxEngine::Data::Frustum& p_frustum, OnyxEngine::Rendering::Driver& p_driver)
+void Game::Rendering::ChunkRenderer::DrawWater(OnyxRendering::Data::PipelineState p_pipelineState, const std::unordered_map<Game::Core::Chunks::ChunkKey, Game::Core::Chunks::Chunk*, Game::Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxRendering::Data::Frustum& p_frustum, OnyxRendering::Driver& p_driver)
 {
 	m_atlasTexture->GetTexture().Bind(0);
+
+	if (m_terrainShader)
+	{
+		m_terrainShader->SetUniformInt("uDiffuse", 0);
+	}
 
 	for (int dx = -p_renderDistance; dx <= p_renderDistance; ++dx)
 	{
@@ -157,12 +163,12 @@ void Game::Rendering::ChunkRenderer::DrawWater(OnyxEngine::Rendering::Data::Pipe
 				continue;
 			}
 
-			p_driver.Draw(p_pso, chunk->WaterBatch, OnyxEngine::Rendering::Settings::EPrimitiveMode::TRIANGLES);
+			p_driver.Draw(p_pipelineState, chunk->WaterBatch, OnyxRendering::Settings::EPrimitiveMode::TRIANGLES);
 		}
 	}
 }
 
-void Game::Rendering::ChunkRenderer::UploadBatch(Game::Core::Chunks::ChunkDrawBatch& p_batch, const std::vector<OnyxEngine::Geometry::Vertex>& p_verts)
+void Game::Rendering::ChunkRenderer::UploadBatch(Game::Core::Chunks::ChunkDrawBatch& p_batch, const std::vector<OnyxRendering::Geometry::Vertex>& p_verts)
 {
 	if (p_verts.empty())
 	{
@@ -173,21 +179,21 @@ void Game::Rendering::ChunkRenderer::UploadBatch(Game::Core::Chunks::ChunkDrawBa
 		return;
 	}
 
-	const uint64_t vertexBytes = p_verts.size() * sizeof(OnyxEngine::Geometry::Vertex);
+	const uint64_t vertexBytes = p_verts.size() * sizeof(OnyxRendering::Geometry::Vertex);
 	const uint32_t quadCount = static_cast<uint32_t>(p_verts.size()) / 4;
 	const uint32_t indexCount = quadCount * 6;
 	const uint64_t indexBytes = indexCount * sizeof(uint32_t);
 
-	p_batch.VertexBuffer = std::make_unique<OnyxEngine::RHI::VertexBuffer>();
-	p_batch.IndexBuffer = std::make_unique<OnyxEngine::RHI::IndexBuffer>();
-	p_batch.VertexArray = std::make_unique<OnyxEngine::RHI::VertexArray>();
+	p_batch.VertexBuffer = std::make_unique<OnyxRendering::RHI::VertexBuffer>();
+	p_batch.IndexBuffer = std::make_unique<OnyxRendering::RHI::IndexBuffer>();
+	p_batch.VertexArray = std::make_unique<OnyxRendering::RHI::VertexArray>();
 
-	p_batch.VertexBuffer->Allocate(vertexBytes, OnyxEngine::Rendering::Settings::EAccessSpecifier::STATIC_DRAW);
-	p_batch.VertexBuffer->Upload(p_verts.data(), OnyxEngine::RHI::BufferMemoryRange{ 0, vertexBytes });
+	p_batch.VertexBuffer->Allocate(vertexBytes, OnyxRendering::Settings::EAccessSpecifier::STATIC_DRAW);
+	p_batch.VertexBuffer->Upload(p_verts.data(), OnyxRendering::RHI::BufferMemoryRange{ 0, vertexBytes });
 
 	GenerateQuadIndices(quadCount, m_batchIndices);
-	p_batch.IndexBuffer->Allocate(indexBytes, OnyxEngine::Rendering::Settings::EAccessSpecifier::STATIC_DRAW);
-	p_batch.IndexBuffer->Upload(m_batchIndices.data(), OnyxEngine::RHI::BufferMemoryRange{ 0, indexBytes });
+	p_batch.IndexBuffer->Allocate(indexBytes, OnyxRendering::Settings::EAccessSpecifier::STATIC_DRAW);
+	p_batch.IndexBuffer->Upload(m_batchIndices.data(), OnyxRendering::RHI::BufferMemoryRange{ 0, indexBytes });
 
 	p_batch.VertexArray->SetLayout(ChunkVertexLayout, *p_batch.VertexBuffer, *p_batch.IndexBuffer);
 

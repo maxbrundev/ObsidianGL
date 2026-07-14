@@ -1,24 +1,23 @@
 #pragma once
 
-#include <OnyxEngine/Rendering/Data/PipelineState.h>
-#include <OnyxEngine/Rendering/Passes/ARenderPass.h>
+#include <OnyxRendering/Data/PipelineState.h>
+#include <OnyxRendering/Core/ARenderPass.h>
 
 #include "Game/Rendering/WorldRenderContext.h"
 
 namespace Game::Rendering
 {
-	class WorldTransparentPass : public OnyxEngine::Rendering::Passes::ARenderPass
+	class WorldTransparentPass : public OnyxRendering::Core::ARenderPass
 	{
 	public:
-		WorldTransparentPass(OnyxEngine::Rendering::Renderer& p_renderer, WorldRenderContext& p_context);
+		WorldTransparentPass(OnyxRendering::Core::Renderer& p_renderer, WorldRenderContext& p_context);
 		~WorldTransparentPass() override = default;
 
-		void OnBeginFrame(const OnyxEngine::Rendering::FrameInfo&) override {}
-		void OnEndFrame() override {}
-		void Draw(OnyxEngine::Rendering::Data::PipelineState p_pso, OnyxEngine::SceneSystem::AScene* p_scene) override;
+	protected:
+		void Draw(OnyxRendering::Data::PipelineState p_pipelineState) override;
 
 	private:
 		WorldRenderContext& m_context;
-		OnyxEngine::Rendering::Data::PipelineState m_waterState;
+		OnyxRendering::Data::PipelineState m_waterState;
 	};
 }

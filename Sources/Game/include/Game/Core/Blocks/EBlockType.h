@@ -14,6 +14,10 @@ namespace Game::Core::Blocks
 		LOG,
 		LEAVES,
 		WATER,
-		SAND
+		SAND,
+		GRAVEL,
+		COAL_ORE,
+		IRON_ORE,
+		GOLD_ORE
 	};
 }

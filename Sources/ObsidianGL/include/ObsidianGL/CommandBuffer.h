@@ -3,22 +3,16 @@
 #include <cstdint>
 #include <vector>
 
-#include <glm/mat4x4.hpp>
-#include <glm/vec3.hpp>
-#include <glm/vec4.hpp>
-
 #include "ObsidianGL/API/Export.h"
 #include "ObsidianGL/Defines/Defines.h"
 #include "ObsidianGL/DrawCommand.h"
 #include "ObsidianGL/ECommandType.h"
-#include "ObsidianGL/FixedFunctionState.h"
 #include "ObsidianGL/PipelineState.h"
 #include "ObsidianGL/RecordedCommand.h"
-#include "ObsidianGL/UniformBlock.h"
 
-namespace ObsidianGL::Programs
+namespace ObsidianGL::Shading
 {
-	class Program;
+	struct Shader;
 }
 
 namespace ObsidianGL
@@ -32,18 +26,14 @@ namespace ObsidianGL
 		void End();
 
 		void SetPipeline(const PipelineState& p_pipeline);
-		void SetFixedFunction(const FixedFunctionState& p_fixedFunction);
 		void SetViewport(int32_t p_x, int32_t p_y, uint32_t p_width, uint32_t p_height);
-		void SetProgram(Programs::Program* p_program);
-		void SetTexture(uint8_t p_slot, uint32_t p_textureId);
+		void SetShader(const Shading::Shader* p_shader);
+		void SetUniforms(const void* p_uniforms);
+		void SetUBO(const void* p_ubo);
+		void SetSSBO(const void* p_ssbo, uint32_t p_count);
 		void SetVertexBuffer(uint32_t p_buffer);
 		void SetIndexBuffer(uint32_t p_buffer);
 		void SetRenderTarget(uint32_t p_target);
-
-		void SetUniform(uint8_t p_slot, float p_value);
-		void SetUniform(uint8_t p_slot, const glm::vec3& p_value);
-		void SetUniform(uint8_t p_slot, const glm::vec4& p_value);
-		void SetUniform(uint8_t p_slot, const glm::mat4& p_value);
 
 		void ClearColor(float p_r, float p_g, float p_b, float p_a);
 		void Clear(uint8_t p_flags);
@@ -59,10 +49,11 @@ namespace ObsidianGL
 	private:
 		std::vector<RecordedCommand> m_commands;
 		PipelineState m_pipelineState;
-		FixedFunctionState m_fixedFunctionState;
-		UniformBlock m_uniforms;
-		Programs::Program* m_program = nullptr;
-		uint32_t m_textures[OGL_MAX_TEXTURE_UNITS] = {};
+		const Shading::Shader* m_shader = nullptr;
+		const void* m_uniforms = nullptr;
+		const void* m_ubo = nullptr;
+		const void* m_ssbo = nullptr;
+		uint32_t m_ssboCount = 0;
 		uint32_t m_viewportWidth = 0;
 		uint32_t m_viewportHeight = 0;
 		uint32_t m_vertexBuffer = 0;

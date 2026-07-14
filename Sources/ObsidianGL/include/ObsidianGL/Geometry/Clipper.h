@@ -18,7 +18,7 @@ namespace ObsidianGL::Geometry
 	class Clipper
 	{
 	public:
-		static inline uint8_t ActiveVaryingCount = 0;
+		static inline thread_local uint32_t ActiveVaryingFloatCount = 0;
 
 		static constexpr uint8_t OUTCODE_INSIDE = 0x00;
 		static constexpr uint8_t OUTCODE_NEAR = 0x01;
@@ -61,111 +61,24 @@ namespace ObsidianGL::Geometry
 			}
 		}
 
-#ifdef OBSIDIAN_USE_AVX2
-		static __m128 InterpolateVec4_AVX2(const __m128& p_a, const __m128& p_b, float p_t)
-		{
-			__m128 tBroadcast = _mm_set1_ps(p_t);
-			__m128 delta = _mm_sub_ps(p_b, p_a);
-
-			return _mm_add_ps(p_a, _mm_mul_ps(delta, tBroadcast));
-		}
-
-		static ClipVertex InterpolateVertex_AVX2(const ClipVertex& p_clipVertex0, const ClipVertex& p_clipVertex1, float p_t)
+		static ClipVertex InterpolateVertex(const ClipVertex& p_clipVertex0, const ClipVertex& p_clipVertex1, float p_t)
 		{
 			ClipVertex result;
 
 			__m128 position0 = _mm_loadu_ps(&p_clipVertex0.Position.x);
 			__m128 position1 = _mm_loadu_ps(&p_clipVertex1.Position.x);
-			__m128 positionResult = InterpolateVec4_AVX2(position0, position1, p_t);
+			__m128 factor = _mm_set1_ps(p_t);
 
-			_mm_storeu_ps(&result.Position.x, positionResult);
+			_mm_storeu_ps(&result.Position.x, _mm_add_ps(position0, _mm_mul_ps(_mm_sub_ps(position1, position0), factor)));
 
-			__m128 color0 = _mm_loadu_ps(&p_clipVertex0.Color.r);
-			__m128 color1 = _mm_loadu_ps(&p_clipVertex1.Color.r);
-			__m128 colorResult = InterpolateVec4_AVX2(color0, color1, p_t);
-
-			_mm_storeu_ps(&result.Color.r, colorResult);
-
-			__m128 normal0 = _mm_set_ps(0.0f, p_clipVertex0.Normal.z, p_clipVertex0.Normal.y, p_clipVertex0.Normal.x);
-			__m128 normal1 = _mm_set_ps(0.0f, p_clipVertex1.Normal.z, p_clipVertex1.Normal.y, p_clipVertex1.Normal.x);
-			__m128 normalResult = InterpolateVec4_AVX2(normal0, normal1, p_t);
-
-			alignas(16) float normalData[4];
-
-			_mm_store_ps(normalData, normalResult);
-
-			result.Normal.x = normalData[0];
-			result.Normal.y = normalData[1];
-			result.Normal.z = normalData[2];
-
-			result.TexCoord.x = p_clipVertex0.TexCoord.x + p_t * (p_clipVertex1.TexCoord.x - p_clipVertex0.TexCoord.x);
-			result.TexCoord.y = p_clipVertex0.TexCoord.y + p_t * (p_clipVertex1.TexCoord.y - p_clipVertex0.TexCoord.y);
-
-			for (uint8_t slot = 0; slot < ActiveVaryingCount; ++slot)
+			for (uint32_t i = 0; i < ActiveVaryingFloatCount; ++i)
 			{
-				__m128 varyingA = _mm_loadu_ps(&p_clipVertex0.Varyings[slot].x);
-				__m128 varyingB = _mm_loadu_ps(&p_clipVertex1.Varyings[slot].x);
-				__m128 varyingResult = InterpolateVec4_AVX2(varyingA, varyingB, p_t);
-
-				_mm_storeu_ps(&result.Varyings[slot].x, varyingResult);
+				result.Varyings[i] = p_clipVertex0.Varyings[i] + p_t * (p_clipVertex1.Varyings[i] - p_clipVertex0.Varyings[i]);
 			}
 
 			return result;
 		}
-#else
-		static __m128 InterpolateVec4_SSE(const __m128& p_a, const __m128& p_b, float p_t)
-		{
-			__m128 tBroadcast = _mm_set1_ps(p_t);
-			__m128 delta = _mm_sub_ps(p_b, p_a);
 
-			return _mm_add_ps(p_a, _mm_mul_ps(delta, tBroadcast));
-		}
-
-		static ClipVertex InterpolateVertex_SSE(const ClipVertex& p_clipVertex0, const ClipVertex& p_clipVertex1, float p_t)
-		{
-			ClipVertex result;
-
-			__m128 position0 = _mm_loadu_ps(&p_clipVertex0.Position.x);
-			__m128 position1 = _mm_loadu_ps(&p_clipVertex1.Position.x);
-			__m128 positionResult = InterpolateVec4_SSE(position0, position1, p_t);
-
-			_mm_storeu_ps(&result.Position.x, positionResult);
-
-			__m128 color0 = _mm_loadu_ps(&p_clipVertex0.Color.r);
-			__m128 color1 = _mm_loadu_ps(&p_clipVertex1.Color.r);
-			__m128 colorResult = InterpolateVec4_SSE(color0, color1, p_t);
-
-			_mm_storeu_ps(&result.Color.r, colorResult);
-
-			__m128 normal0 = _mm_set_ps(0.0f, p_clipVertex0.Normal.z, p_clipVertex0.Normal.y, p_clipVertex0.Normal.x);
-			__m128 normal1 = _mm_set_ps(0.0f, p_clipVertex1.Normal.z, p_clipVertex1.Normal.y, p_clipVertex1.Normal.x);
-			__m128 normalResult = InterpolateVec4_SSE(normal0, normal1, p_t);
-
-			alignas(16) float normalData[4];
-
-			_mm_store_ps(normalData, normalResult);
-
-			result.Normal.x = normalData[0];
-			result.Normal.y = normalData[1];
-			result.Normal.z = normalData[2];
-
-			result.TexCoord.x = p_clipVertex0.TexCoord.x + p_t * (p_clipVertex1.TexCoord.x - p_clipVertex0.TexCoord.x);
-			result.TexCoord.y = p_clipVertex0.TexCoord.y + p_t * (p_clipVertex1.TexCoord.y - p_clipVertex0.TexCoord.y);
-
-			for (uint8_t slot = 0; slot < ActiveVaryingCount; ++slot)
-			{
-				__m128 varyingA = _mm_loadu_ps(&p_clipVertex0.Varyings[slot].x);
-				__m128 varyingB = _mm_loadu_ps(&p_clipVertex1.Varyings[slot].x);
-				__m128 varyingResult = InterpolateVec4_SSE(varyingA, varyingB, p_t);
-
-				_mm_storeu_ps(&result.Varyings[slot].x, varyingResult);
-			}
-
-			return result;
-		}
-#endif
-
-		// Clip polygon against a single plane using Sutherland-Hodgman algorithm
 		static void ClipPolygonAgainstPlane(ClipPolygon& p_clipPolygon, EClipPlane p_clipPlane)
 		{
 			if (p_clipPolygon.VertexCount == 0)
@@ -189,11 +102,7 @@ namespace ObsidianGL::Geometry
 				{
 					float t = previousDistance / (previousDistance - currentDistance);
 
-#ifdef OBSIDIAN_USE_AVX2
-					outputVertices[outputCount++] = InterpolateVertex_AVX2(*previousClipVertex, *currentVertex, t);
-#else
-					outputVertices[outputCount++] = InterpolateVertex_SSE(*previousClipVertex, *currentVertex, t);
-#endif
+					outputVertices[outputCount++] = InterpolateVertex(*previousClipVertex, *currentVertex, t);
 				}
 
 				if (currentDistance >= 0.0f)
@@ -230,11 +139,7 @@ namespace ObsidianGL::Geometry
 
 			float t = distance0 / (distance0 - distance1);
 
-#ifdef OBSIDIAN_USE_AVX2
-			ClipVertex clipped = InterpolateVertex_AVX2(p_clipVertex0, p_clipVertex1, t);
-#else
-			ClipVertex clipped = InterpolateVertex_SSE(p_clipVertex0, p_clipVertex1, t);
-#endif
+			ClipVertex clipped = InterpolateVertex(p_clipVertex0, p_clipVertex1, t);
 
 			if (distance0 < 0.0f)
 			{

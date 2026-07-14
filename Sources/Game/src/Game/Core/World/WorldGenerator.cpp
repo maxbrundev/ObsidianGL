@@ -26,29 +26,129 @@ static int TreeTrunkHeight(int p_x, int p_z)
 	return Game::Core::World::Settings::TREE_TRUNK_MIN + static_cast<int>(h % (Game::Core::World::Settings::TREE_TRUNK_MAX - Game::Core::World::Settings::TREE_TRUNK_MIN + 1));
 }
 
+static float Lerp(float p_a, float p_b, float p_t)
+{
+	return p_a + (p_b - p_a) * p_t;
+}
+
+static float Smoothstep(float p_edge0, float p_edge1, float p_x)
+{
+	float t = std::clamp((p_x - p_edge0) / (p_edge1 - p_edge0), 0.0f, 1.0f);
+
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static float ContinentHeight(float p_continent)
+{
+	constexpr float SPLINE[6][2] = { { -1.0f, 16.0f }, { -0.4f, 26.0f }, { -0.15f, 41.0f }, { 0.1f, 48.0f }, { 0.5f, 62.0f }, { 1.0f, 78.0f } };
+
+	for (int i = 0; i < 5; ++i)
+	{
+		if (p_continent <= SPLINE[i + 1][0])
+		{
+			float t = std::clamp((p_continent - SPLINE[i][0]) / (SPLINE[i + 1][0] - SPLINE[i][0]), 0.0f, 1.0f);
+
+			return Lerp(SPLINE[i][1], SPLINE[i + 1][1], t);
+		}
+	}
+
+	return SPLINE[5][1];
+}
+
+static Game::Core::Blocks::EBlockType SurfaceBlock(Game::Core::World::EBiome p_biome)
+{
+	switch (p_biome)
+	{
+	case Game::Core::World::EBiome::OCEAN: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::BEACH: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::RIVER: return Game::Core::Blocks::EBlockType::GRAVEL;
+	case Game::Core::World::EBiome::DESERT: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::MOUNTAINS: return Game::Core::Blocks::EBlockType::STONE;
+	default: return Game::Core::Blocks::EBlockType::GRASS;
+	}
+}
+
+static Game::Core::Blocks::EBlockType FillerBlock(Game::Core::World::EBiome p_biome)
+{
+	switch (p_biome)
+	{
+	case Game::Core::World::EBiome::OCEAN: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::BEACH: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::RIVER: return Game::Core::Blocks::EBlockType::GRAVEL;
+	case Game::Core::World::EBiome::DESERT: return Game::Core::Blocks::EBlockType::SAND;
+	case Game::Core::World::EBiome::MOUNTAINS: return Game::Core::Blocks::EBlockType::STONE;
+	default: return Game::Core::Blocks::EBlockType::DIRT;
+	}
+}
+
 void Game::Core::World::WorldGenerator::Initialize()
 {
-	TerrainNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
-	TerrainNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
-	TerrainNoise.SetFractalOctaves(5);
-	TerrainNoise.SetFrequency(0.01f);
-	TerrainNoise.SetSeed(42);
+	ContinentNoise.SetSeed(Settings::WORLD_SEED);
+	ContinentNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	ContinentNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	ContinentNoise.SetFractalOctaves(4);
+	ContinentNoise.SetFrequency(Settings::CONTINENT_FREQUENCY);
 
-	CaveNoise1.SetNoiseType(FastNoiseLite::NoiseType_Perlin);
-	CaveNoise1.SetFractalType(FastNoiseLite::FractalType_None);
-	CaveNoise1.SetFrequency(Settings::CAVE_FREQUENCY);
-	CaveNoise1.SetSeed(1337);
+	MountainMaskNoise.SetSeed(Settings::WORLD_SEED + 1);
+	MountainMaskNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	MountainMaskNoise.SetFrequency(Settings::MOUNTAIN_MASK_FREQUENCY);
 
-	CaveNoise2.SetNoiseType(FastNoiseLite::NoiseType_Perlin);
-	CaveNoise2.SetFractalType(FastNoiseLite::FractalType_None);
-	CaveNoise2.SetFrequency(Settings::CAVE_FREQUENCY);
-	CaveNoise2.SetSeed(7331);
+	MountainRidgeNoise.SetSeed(Settings::WORLD_SEED + 2);
+	MountainRidgeNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	MountainRidgeNoise.SetFractalType(FastNoiseLite::FractalType_Ridged);
+	MountainRidgeNoise.SetFractalOctaves(4);
+	MountainRidgeNoise.SetFrequency(Settings::MOUNTAIN_RIDGE_FREQUENCY);
 
-	WaterNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
-	WaterNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
-	WaterNoise.SetFractalOctaves(3);
-	WaterNoise.SetFrequency(0.005f);
-	WaterNoise.SetSeed(9999);
+	DetailNoise.SetSeed(Settings::WORLD_SEED + 3);
+	DetailNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	DetailNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	DetailNoise.SetFractalOctaves(3);
+	DetailNoise.SetFrequency(Settings::DETAIL_FREQUENCY);
+
+	RiverNoise.SetSeed(Settings::WORLD_SEED + 4);
+	RiverNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	RiverNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	RiverNoise.SetFractalOctaves(2);
+	RiverNoise.SetFrequency(Settings::RIVER_FREQUENCY);
+
+	RiverWarpNoise.SetSeed(Settings::WORLD_SEED + 5);
+	RiverWarpNoise.SetDomainWarpType(FastNoiseLite::DomainWarpType_OpenSimplex2);
+	RiverWarpNoise.SetDomainWarpAmp(Settings::RIVER_WARP_STRENGTH);
+	RiverWarpNoise.SetFrequency(Settings::RIVER_WARP_FREQUENCY);
+
+	TemperatureNoise.SetSeed(Settings::WORLD_SEED + 6);
+	TemperatureNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	TemperatureNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	TemperatureNoise.SetFractalOctaves(2);
+	TemperatureNoise.SetFrequency(Settings::TEMPERATURE_FREQUENCY);
+
+	HumidityNoise.SetSeed(Settings::WORLD_SEED + 7);
+	HumidityNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	HumidityNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	HumidityNoise.SetFractalOctaves(2);
+	HumidityNoise.SetFrequency(Settings::HUMIDITY_FREQUENCY);
+
+	CaveTunnelNoise1.SetSeed(Settings::WORLD_SEED + 8);
+	CaveTunnelNoise1.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	CaveTunnelNoise1.SetFrequency(Settings::CAVE_TUNNEL_FREQUENCY);
+
+	CaveTunnelNoise2.SetSeed(Settings::WORLD_SEED + 9);
+	CaveTunnelNoise2.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	CaveTunnelNoise2.SetFrequency(Settings::CAVE_TUNNEL_FREQUENCY);
+
+	CaveThicknessNoise.SetSeed(Settings::WORLD_SEED + 10);
+	CaveThicknessNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	CaveThicknessNoise.SetFrequency(Settings::CAVE_THICKNESS_FREQUENCY);
+
+	CavernNoise.SetSeed(Settings::WORLD_SEED + 11);
+	CavernNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	CavernNoise.SetFractalType(FastNoiseLite::FractalType_FBm);
+	CavernNoise.SetFractalOctaves(2);
+	CavernNoise.SetFrequency(Settings::CAVERN_FREQUENCY);
+
+	OreNoise.SetSeed(Settings::WORLD_SEED + 12);
+	OreNoise.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+	OreNoise.SetFrequency(Settings::ORE_FREQUENCY);
 }
 
 void Game::Core::World::WorldGenerator::GenerateChunk(Chunks::Chunk& p_chunk) const
@@ -61,28 +161,114 @@ void Game::Core::World::WorldGenerator::GenerateChunk(Chunks::Chunk& p_chunk) co
 	p_chunk.Generated = true;
 	p_chunk.MeshDirty = true;
 
-	SurfaceMap surface = {};
+	ColumnMap columns;
 
-	GenerateTerrain(p_chunk, surface);
-	CarveCaves(p_chunk, surface);
-	FillWater(p_chunk, surface);
-	PlaceTrees(p_chunk, surface);
+	ComputeColumns(p_chunk, columns);
+	GenerateTerrain(p_chunk, columns);
+	CarveCaves(p_chunk, columns);
+	FillWater(p_chunk, columns);
+	PlaceTrees(p_chunk, columns);
 }
 
-void Game::Core::World::WorldGenerator::GenerateTerrain(Chunks::Chunk& p_chunk, SurfaceMap& p_surface) const
+Game::Core::World::WorldGenerator::ColumnInfo Game::Core::World::WorldGenerator::ComputeColumn(int p_worldX, int p_worldZ) const
+{
+	float wx = static_cast<float>(p_worldX);
+	float wz = static_cast<float>(p_worldZ);
+
+	float continent = ContinentNoise.GetNoise(wx, wz);
+	float height = ContinentHeight(continent);
+
+	float mountainMask = Smoothstep(0.1f, 0.6f, MountainMaskNoise.GetNoise(wx, wz));
+	float landFactor = Smoothstep(-0.2f, 0.1f, continent);
+	float mountainFactor = mountainMask * landFactor;
+	float ridge = (MountainRidgeNoise.GetNoise(wx, wz) + 1.0f) * 0.5f;
+
+	float detail = DetailNoise.GetNoise(wx, wz);
+
+	height += mountainFactor * ridge * Settings::MOUNTAIN_HEIGHT;
+	height += detail * Settings::DETAIL_AMPLITUDE;
+
+	float riverX = wx;
+	float riverZ = wz;
+
+	RiverWarpNoise.DomainWarp(riverX, riverZ);
+
+	float riverDistance = std::abs(RiverNoise.GetNoise(riverX, riverZ));
+	float river = 1.0f - Smoothstep(Settings::RIVER_CORE, Settings::RIVER_BANK, riverDistance);
+
+	river *= Smoothstep(-0.25f, 0.0f, continent);
+
+	float riverBed = static_cast<float>(Settings::RIVER_BED);
+
+	if (river > 0.0f && height > riverBed)
+	{
+		height = Lerp(height, riverBed, river);
+	}
+
+	ColumnInfo column;
+
+	column.Surface = std::clamp(static_cast<int>(height), 4, Settings::CHUNK_HEIGHT - 3);
+
+	float temperature = TemperatureNoise.GetNoise(wx, wz);
+	float humidity = HumidityNoise.GetNoise(wx, wz);
+
+	if (river > 0.5f && column.Surface <= Settings::WATER_LEVEL + 1)
+	{
+		column.Biome = EBiome::RIVER;
+	}
+	else if (column.Surface < Settings::WATER_LEVEL - 1)
+	{
+		column.Biome = EBiome::OCEAN;
+	}
+	else if (column.Surface <= Settings::WATER_LEVEL + 1)
+	{
+		column.Biome = EBiome::BEACH;
+	}
+	else if (static_cast<float>(column.Surface) >= static_cast<float>(Settings::MOUNTAIN_STONE_LINE) + detail * 8.0f)
+	{
+		column.Biome = EBiome::MOUNTAINS;
+	}
+	else if (temperature > 0.3f && humidity < 0.0f)
+	{
+		column.Biome = EBiome::DESERT;
+	}
+	else if (humidity > 0.15f)
+	{
+		column.Biome = EBiome::FOREST;
+	}
+	else
+	{
+		column.Biome = EBiome::PLAINS;
+	}
+
+	return column;
+}
+
+void Game::Core::World::WorldGenerator::ComputeColumns(const Chunks::Chunk& p_chunk, ColumnMap& p_columns) const
 {
 	for (int lx = 0; lx < Settings::CHUNK_SIZE; ++lx)
 	{
 		for (int lz = 0; lz < Settings::CHUNK_SIZE; ++lz)
 		{
+			p_columns[lx][lz] = ComputeColumn(p_chunk.ChunkX * Settings::CHUNK_SIZE + lx, p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz);
+		}
+	}
+}
+
+void Game::Core::World::WorldGenerator::GenerateTerrain(Chunks::Chunk& p_chunk, const ColumnMap& p_columns) const
+{
+	for (int lx = 0; lx < Settings::CHUNK_SIZE; ++lx)
+	{
+		for (int lz = 0; lz < Settings::CHUNK_SIZE; ++lz)
+		{
+			const ColumnInfo& column = p_columns[lx][lz];
+			int surface = column.Surface;
+
+			bool underwater = column.Biome == EBiome::OCEAN || column.Biome == EBiome::BEACH || column.Biome == EBiome::RIVER;
+			int fillerDepth = underwater ? Settings::FILLER_DEPTH_UNDERWATER : Settings::FILLER_DEPTH;
+
 			float wx = static_cast<float>(p_chunk.ChunkX * Settings::CHUNK_SIZE + lx);
 			float wz = static_cast<float>(p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz);
-
-			float noise = (TerrainNoise.GetNoise(wx, wz) + 1.0f) * 0.5f;
-			int sy = static_cast<int>(4.0f + noise * static_cast<float>(Settings::CHUNK_HEIGHT - 8));
-			sy = std::clamp(sy, 4, Settings::CHUNK_HEIGHT - 2);
-
-			p_surface[lx][lz] = sy;
 
 			for (int ly = 0; ly < Settings::CHUNK_HEIGHT; ++ly)
 			{
@@ -90,143 +276,154 @@ void Game::Core::World::WorldGenerator::GenerateTerrain(Chunks::Chunk& p_chunk, 
 				{
 					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::BEDROCK;
 				}
-				else if (ly < sy - 4)
+				else if (ly > surface)
 				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::STONE;
+					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::AIR;
 				}
-				else if (ly < sy)
+				else if (ly == surface)
 				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::DIRT;
+					p_chunk.Blocks[lx][ly][lz] = SurfaceBlock(column.Biome);
 				}
-				else if (ly == sy)
+				else if (ly >= surface - fillerDepth)
 				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::GRASS;
+					p_chunk.Blocks[lx][ly][lz] = FillerBlock(column.Biome);
 				}
 				else
 				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::AIR;
+					float ore = OreNoise.GetNoise(wx, static_cast<float>(ly), wz);
+
+					if (ly <= Settings::GOLD_ORE_MAX_Y && ore > Settings::GOLD_ORE_THRESHOLD)
+					{
+						p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::GOLD_ORE;
+					}
+					else if (ore > Settings::COAL_ORE_THRESHOLD)
+					{
+						p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::COAL_ORE;
+					}
+					else if (ly <= Settings::IRON_ORE_MAX_Y && ore < -Settings::IRON_ORE_THRESHOLD)
+					{
+						p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::IRON_ORE;
+					}
+					else
+					{
+						p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::STONE;
+					}
 				}
 			}
 		}
 	}
 }
 
-void Game::Core::World::WorldGenerator::CarveCaves(Chunks::Chunk& p_chunk, const SurfaceMap& p_surface) const
+void Game::Core::World::WorldGenerator::CarveCaves(Chunks::Chunk& p_chunk, const ColumnMap& p_columns) const
 {
-	if constexpr (Settings::CAVE_DENSITY <= 0.0f)
-	{
-		return;
-	}
-
 	for (int lx = 0; lx < Settings::CHUNK_SIZE; ++lx)
 	{
 		for (int lz = 0; lz < Settings::CHUNK_SIZE; ++lz)
 		{
-			int sy = p_surface[lx][lz];
+			const ColumnInfo& column = p_columns[lx][lz];
+			int surface = column.Surface;
 
-			for (int ly = Settings::CAVE_MIN_Y; ly <= sy; ++ly)
-			{
-				float wx = static_cast<float>(p_chunk.ChunkX * Settings::CHUNK_SIZE + lx);
-				float wy = static_cast<float>(ly);
-				float wz = static_cast<float>(p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz);
+			bool waterColumn = surface <= Settings::WATER_LEVEL + 1;
+			int maxCarveY = waterColumn ? surface - Settings::CAVE_WATER_ROOF : surface;
 
-				float n1 = CaveNoise1.GetNoise(wx, wy, wz);
-				float n2 = CaveNoise2.GetNoise(wx, wy, wz);
-
-				float d1 = std::abs(n1);
-				float d2 = std::abs(n2);
-
-				float threshold = Settings::CAVE_THRESHOLD * Settings::CAVE_DENSITY;
-				int distToSurface = sy - ly;
-
-				if (distToSurface < Settings::CAVE_MAX_Y_OFFSET)
-				{
-					float t = static_cast<float>(distToSurface) / static_cast<float>(Settings::CAVE_MAX_Y_OFFSET);
-					threshold *= 0.7f + 0.3f * t;
-				}
-
-				if (d1 < threshold && d2 < threshold)
-				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::AIR;
-				}
-			}
-		}
-	}
-}
-
-void Game::Core::World::WorldGenerator::FillWater(Chunks::Chunk& p_chunk, const SurfaceMap& p_surface) const
-{
-	if constexpr (Settings::WATER_DENSITY <= 0.0f)
-	{
-		return;
-	}
-
-	for (int lx = 0; lx < Settings::CHUNK_SIZE; ++lx)
-	{
-		for (int lz = 0; lz < Settings::CHUNK_SIZE; ++lz)
-		{
 			float wx = static_cast<float>(p_chunk.ChunkX * Settings::CHUNK_SIZE + lx);
 			float wz = static_cast<float>(p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz);
 
-			float waterNoise = (WaterNoise.GetNoise(wx, wz) + 1.0f) * 0.5f;
+			float thickness = Settings::CAVE_TUNNEL_THRESHOLD * (1.0f + 0.5f * CaveThicknessNoise.GetNoise(wx, wz));
 
-			if (waterNoise > Settings::WATER_DENSITY)
+			for (int ly = Settings::CAVE_MIN_Y; ly <= maxCarveY; ++ly)
 			{
-				continue;
-			}
+				float wy = static_cast<float>(ly) * Settings::CAVE_VERTICAL_SQUASH;
 
-			int sy = p_surface[lx][lz];
+				float n1 = CaveTunnelNoise1.GetNoise(wx, wy, wz);
+				float n2 = CaveTunnelNoise2.GetNoise(wx, wy, wz);
 
-			if (sy <= Settings::WATER_LEVEL + 1 && p_chunk.Blocks[lx][sy][lz] == Blocks::EBlockType::GRASS)
-			{
-				p_chunk.Blocks[lx][sy][lz] = Blocks::EBlockType::SAND;
+				float localThickness = thickness;
 
-				for (int d = 1; d <= 3 && sy - d >= 1; ++d)
+				if (surface - ly < Settings::CAVE_SURFACE_TAPER)
 				{
-					if (p_chunk.Blocks[lx][sy - d][lz] == Blocks::EBlockType::DIRT)
+					localThickness *= 0.75f;
+				}
+
+				bool carve = std::abs(n1) < localThickness && std::abs(n2) < localThickness;
+
+				if (!carve && ly >= Settings::CAVERN_MIN_Y && ly < Settings::CAVERN_MAX_Y)
+				{
+					float cavern = CavernNoise.GetNoise(wx, static_cast<float>(ly), wz);
+					float fade = Smoothstep(static_cast<float>(Settings::CAVERN_MAX_Y - 6), static_cast<float>(Settings::CAVERN_MAX_Y), static_cast<float>(ly));
+
+					if (cavern > Settings::CAVERN_THRESHOLD + fade * 0.6f)
 					{
-						p_chunk.Blocks[lx][sy - d][lz] = Blocks::EBlockType::SAND;
+						carve = true;
 					}
 				}
+
+				if (carve)
+				{
+					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::AIR;
+				}
+			}
+		}
+	}
+}
+
+void Game::Core::World::WorldGenerator::FillWater(Chunks::Chunk& p_chunk, const ColumnMap& p_columns) const
+{
+	for (int lx = 0; lx < Settings::CHUNK_SIZE; ++lx)
+	{
+		for (int lz = 0; lz < Settings::CHUNK_SIZE; ++lz)
+		{
+			if (p_columns[lx][lz].Surface >= Settings::WATER_LEVEL)
+			{
+				continue;
 			}
 
 			for (int ly = Settings::WATER_LEVEL; ly >= 1; --ly)
 			{
-				Blocks::EBlockType b = p_chunk.Blocks[lx][ly][lz];
-
-				if (b == Blocks::EBlockType::AIR)
-				{
-					p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::WATER;
-				}
-				else if (b != Blocks::EBlockType::WATER)
+				if (p_chunk.Blocks[lx][ly][lz] != Blocks::EBlockType::AIR)
 				{
 					break;
 				}
+
+				p_chunk.Blocks[lx][ly][lz] = Blocks::EBlockType::WATER;
 			}
 		}
 	}
 }
 
-void Game::Core::World::WorldGenerator::PlaceTrees(Chunks::Chunk& p_chunk, const SurfaceMap& p_surface) const
+void Game::Core::World::WorldGenerator::PlaceTrees(Chunks::Chunk& p_chunk, const ColumnMap& p_columns) const
 {
-	if constexpr (Settings::TREE_DENSITY <= 0.0f)
-	{
-		return;
-	}
-
 	for (int lx = Settings::TREE_MARGIN; lx < Settings::CHUNK_SIZE - Settings::TREE_MARGIN; ++lx)
 	{
 		for (int lz = Settings::TREE_MARGIN; lz < Settings::CHUNK_SIZE - Settings::TREE_MARGIN; ++lz)
 		{
-			int wx = p_chunk.ChunkX * Settings::CHUNK_SIZE + lx;
-			int wz = p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz;
+			const ColumnInfo& column = p_columns[lx][lz];
 
-			if (TreeHash(wx, wz) >= Settings::TREE_DENSITY)
+			float density = 0.0f;
+
+			if (column.Biome == EBiome::FOREST)
+			{
+				density = Settings::TREE_DENSITY_FOREST;
+			}
+			else if (column.Biome == EBiome::PLAINS)
+			{
+				density = Settings::TREE_DENSITY_PLAINS;
+			}
+
+			if (density <= 0.0f)
 			{
 				continue;
 			}
 
-			int sy = p_surface[lx][lz];
+			int wx = p_chunk.ChunkX * Settings::CHUNK_SIZE + lx;
+			int wz = p_chunk.ChunkZ * Settings::CHUNK_SIZE + lz;
+
+			if (TreeHash(wx, wz) >= density)
+			{
+				continue;
+			}
+
+			int sy = column.Surface;
 
 			if (p_chunk.Blocks[lx][sy][lz] != Blocks::EBlockType::GRASS)
 			{

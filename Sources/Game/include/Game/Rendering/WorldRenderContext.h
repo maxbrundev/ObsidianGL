@@ -1,6 +1,6 @@
 #pragma once
 
-#include <OnyxEngine/Data/Frustum.h>
+#include <OnyxRendering/Data/Frustum.h>
 
 namespace Game::Rendering
 {
@@ -13,11 +13,11 @@ namespace Game::Rendering
 		bool UseProgram = true;
 
 		bool FrustumFrozen = false;
-		OnyxEngine::Data::Frustum FrozenFrustum;
+		OnyxRendering::Data::Frustum FrozenFrustum;
 
 		void ToggleProgram() { UseProgram = !UseProgram; }
 
-		void ToggleFrustumFreeze(const OnyxEngine::Data::Frustum& p_current)
+		void ToggleFrustumFreeze(const OnyxRendering::Data::Frustum& p_current)
 		{
 			FrustumFrozen = !FrustumFrozen;
 
@@ -27,7 +27,7 @@ namespace Game::Rendering
 			}
 		}
 
-		const OnyxEngine::Data::Frustum& GetActiveFrustum(const OnyxEngine::Data::Frustum& p_current) const
+		const OnyxRendering::Data::Frustum& GetActiveFrustum(const OnyxRendering::Data::Frustum& p_current) const
 		{
 			return FrustumFrozen ? FrozenFrustum : p_current;
 		}

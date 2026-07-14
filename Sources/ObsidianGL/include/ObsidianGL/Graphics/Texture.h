@@ -32,12 +32,24 @@ namespace ObsidianGL::Graphics
 		bool IsWidthPow2 = false;
 		bool IsHeightPow2 = false;
 
+		uint32_t* FaceData[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+		bool IsCubemap = false;
+
 		~Texture()
 		{
 			if (Data != nullptr)
 			{
 				Utils::Memory::AlignedFree(Data);
 				Data = nullptr;
+			}
+
+			for (uint32_t face = 0; face < 6; ++face)
+			{
+				if (FaceData[face] != nullptr)
+				{
+					Utils::Memory::AlignedFree(FaceData[face]);
+					FaceData[face] = nullptr;
+				}
 			}
 		}
 
@@ -81,6 +93,69 @@ namespace ObsidianGL::Graphics
 					Data[i] = (static_cast<uint32_t>(r) << 24) | (static_cast<uint32_t>(g) << 16) | (static_cast<uint32_t>(b) << 8) | 0xFF;
 				}
 			}
+		}
+
+		void UploadFace(uint32_t p_face, uint32_t p_width, uint32_t p_height, uint16_t p_format, const uint8_t* p_pixels)
+		{
+			if (p_face >= 6)
+			{
+				return;
+			}
+
+			if (FaceData[p_face] != nullptr)
+			{
+				Utils::Memory::AlignedFree(FaceData[p_face]);
+			}
+
+			IsCubemap = true;
+			Width = p_width;
+			Height = p_height;
+
+			IsWidthPow2 = (p_width & (p_width - 1)) == 0 && p_width > 0;
+			IsHeightPow2 = (p_height & (p_height - 1)) == 0 && p_height > 0;
+
+			WidthMask = static_cast<int32_t>(p_width - 1);
+			HeightMask = static_cast<int32_t>(p_height - 1);
+
+			uint32_t pixelCount = p_width * p_height;
+			FaceData[p_face] = static_cast<uint32_t*>(Utils::Memory::AlignedAlloc(pixelCount * sizeof(uint32_t), 32));
+
+			if (p_format == OGL_RGBA)
+			{
+				for (uint32_t i = 0; i < pixelCount; ++i)
+				{
+					uint8_t r = p_pixels[i * 4 + 0];
+					uint8_t g = p_pixels[i * 4 + 1];
+					uint8_t b = p_pixels[i * 4 + 2];
+					uint8_t a = p_pixels[i * 4 + 3];
+					FaceData[p_face][i] = (static_cast<uint32_t>(r) << 24) | (static_cast<uint32_t>(g) << 16) | (static_cast<uint32_t>(b) << 8) | static_cast<uint32_t>(a);
+				}
+			}
+			else if (p_format == OGL_RGB)
+			{
+				for (uint32_t i = 0; i < pixelCount; ++i)
+				{
+					uint8_t r = p_pixels[i * 3 + 0];
+					uint8_t g = p_pixels[i * 3 + 1];
+					uint8_t b = p_pixels[i * 3 + 2];
+					FaceData[p_face][i] = (static_cast<uint32_t>(r) << 24) | (static_cast<uint32_t>(g) << 16) | (static_cast<uint32_t>(b) << 8) | 0xFF;
+				}
+			}
+		}
+
+		uint32_t SampleFace(uint32_t p_face, float p_u, float p_v) const
+		{
+			const uint32_t* faceData = FaceData[p_face];
+
+			if (faceData == nullptr)
+			{
+				return 0xFFFFFFFF;
+			}
+
+			int32_t texelX = WrapCoordX(static_cast<int32_t>(p_u * Width));
+			int32_t texelY = WrapCoordY(static_cast<int32_t>(p_v * Height));
+
+			return faceData[texelY * Width + texelX];
 		}
 
 		int32_t WrapCoordX(int32_t p_coord) const
@@ -195,7 +270,6 @@ namespace ObsidianGL::Graphics
 			return SampleNearest(p_u, p_v);
 		}
 
-#ifdef OBSIDIAN_USE_AVX2
 		void SampleNearest8_AVX2(const float* p_u, const float* p_v, uint32_t* p_outTexels) const
 		{
 			__m256i texelCoordsX = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p_u), _mm256_set1_ps(Width)));
@@ -271,9 +345,6 @@ namespace ObsidianGL::Graphics
 			_mm256_storeu_si256(reinterpret_cast<__m256i*>(p_outTexels), sampledTexels);
 		}
 
-#endif
-
-#if defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
 		void SampleNearest4_SSE(const float* p_u, const float* p_v, uint32_t* p_outTexels) const
 		{
 			__m128i texelCoordsX = _mm_cvttps_epi32(_mm_mul_ps(_mm_loadu_ps(p_u), _mm_set1_ps(Width)));
@@ -433,6 +504,5 @@ namespace ObsidianGL::Graphics
 			}
 #endif
 		}
-#endif
 	};
 }

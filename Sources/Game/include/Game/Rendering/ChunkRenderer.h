@@ -4,12 +4,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include <OnyxEngine/Data/Frustum.h>
-#include <OnyxEngine/Geometry/Vertex.h>
-#include <OnyxEngine/Rendering/Data/PipelineState.h>
-#include <OnyxEngine/Rendering/Driver.h>
-#include <OnyxEngine/Resources/AShader.h>
-#include <OnyxEngine/Resources/Texture.h>
+#include <OnyxRendering/Data/Frustum.h>
+#include <OnyxRendering/Geometry/Vertex.h>
+#include <OnyxRendering/Data/PipelineState.h>
+#include <OnyxRendering/Driver.h>
+#include <OnyxRendering/Resources/AShader.h>
+#include <OnyxRendering/Resources/Texture.h>
 
 #include "Game/Core/Chunks/Chunk.h"
 #include "Game/Core/Chunks/ChunkKey.h"
@@ -20,25 +20,25 @@ namespace Game::Rendering
 	class ChunkRenderer
 	{
 	public:
-		void Initialize(OnyxEngine::Rendering::Driver& p_driver);
+		void Initialize(OnyxRendering::Driver& p_driver);
 		void Shutdown();
 
 		void UploadChunkMesh(Core::Chunks::Chunk& p_chunk, const Core::Mesh::ChunkMeshData& p_meshData);
 
-		void DrawOpaque(OnyxEngine::Rendering::Data::PipelineState p_pso, const std::unordered_map<Core::Chunks::ChunkKey, Core::Chunks::Chunk*, Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxEngine::Data::Frustum& p_frustum, OnyxEngine::Rendering::Driver& p_driver);
+		void DrawOpaque(OnyxRendering::Data::PipelineState p_pipelineState, const std::unordered_map<Core::Chunks::ChunkKey, Core::Chunks::Chunk*, Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxRendering::Data::Frustum& p_frustum, OnyxRendering::Driver& p_driver);
 
-		void DrawWater(OnyxEngine::Rendering::Data::PipelineState p_pso, const std::unordered_map<Core::Chunks::ChunkKey, Core::Chunks::Chunk*, Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxEngine::Data::Frustum& p_frustum, OnyxEngine::Rendering::Driver& p_driver);
+		void DrawWater(OnyxRendering::Data::PipelineState p_pipelineState, const std::unordered_map<Core::Chunks::ChunkKey, Core::Chunks::Chunk*, Core::Chunks::ChunkKeyHash>& p_chunks, int p_playerCX, int p_playerCZ, int p_renderDistance, const OnyxRendering::Data::Frustum& p_frustum, OnyxRendering::Driver& p_driver);
 
-		OnyxEngine::Resources::AShader* GetTerrainShader() const { return m_terrainShader.get(); }
-		OnyxEngine::Resources::Texture* GetAtlasTexture() const { return m_atlasTexture; }
+		OnyxRendering::Resources::AShader* GetTerrainShader() const { return m_terrainShader; }
+		OnyxRendering::Resources::Texture* GetAtlasTexture() const { return m_atlasTexture; }
 
 	private:
-		void UploadBatch(Core::Chunks::ChunkDrawBatch& p_batch, const std::vector<OnyxEngine::Geometry::Vertex>& p_verts);
+		void UploadBatch(Core::Chunks::ChunkDrawBatch& p_batch, const std::vector<OnyxRendering::Geometry::Vertex>& p_verts);
 
 		static void GenerateQuadIndices(uint32_t p_quadCount, std::vector<uint32_t>& p_out);
 
-		std::unique_ptr<OnyxEngine::Resources::AShader> m_terrainShader;
-		OnyxEngine::Resources::Texture* m_atlasTexture = nullptr;
+		OnyxRendering::Resources::AShader* m_terrainShader = nullptr;
+		OnyxRendering::Resources::Texture* m_atlasTexture = nullptr;
 		std::vector<uint32_t> m_batchIndices;
 	};
 }

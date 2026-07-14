@@ -4,16 +4,32 @@
 #include <cstdint>
 #include <vector>
 
+
 #include "ObsidianGL/Buffers/FrameBuffer.h"
 #include "ObsidianGL/Graphics/Color.h"
 #include "ObsidianGL/Rasterization/Tiling/BinnedPrimitive.h"
-#include "ObsidianGL/Rasterization/Tiling/ProgramContext.h"
 #include "ObsidianGL/Rasterization/Tiling/RasterizeCallback.h"
 #include "ObsidianGL/Threading/ThreadPool.h"
 
 namespace ObsidianGL::Rasterization::Tiling
 {
 	static constexpr uint32_t TILE_SIZE = 64;
+
+	struct TileReference
+	{
+		uint32_t DrawIndex;
+		uint32_t PrimitiveIndex;
+
+		bool operator<(const TileReference& p_other) const
+		{
+			if (DrawIndex != p_other.DrawIndex)
+			{
+				return DrawIndex < p_other.DrawIndex;
+			}
+
+			return PrimitiveIndex < p_other.PrimitiveIndex;
+		}
+	};
 
 	struct TileRasterizer
 	{
@@ -23,10 +39,7 @@ namespace ObsidianGL::Rasterization::Tiling
 		uint32_t FrameBufferWidth = 0;
 		uint32_t FrameBufferHeight = 0;
 
-		std::vector<std::vector<uint32_t>> TileBins;
-		std::vector<BinnedPrimitive> Primitives;
-		std::vector<ProgramContext> ProgramContexts;
-		std::vector<uint32_t> PrimitiveContextIndex;
+		std::vector<std::vector<TileReference>> TileBins;
 		std::vector<uint32_t> ActiveTiles;
 
 		Threading::ThreadPool Pool;
@@ -72,9 +85,6 @@ namespace ObsidianGL::Rasterization::Tiling
 			{
 				Pool.Destroy();
 				TileBins.clear();
-				Primitives.clear();
-				ProgramContexts.clear();
-				PrimitiveContextIndex.clear();
 				ActiveTiles.clear();
 				DebugTileVisible.clear();
 				Initialized = false;
@@ -106,60 +116,10 @@ namespace ObsidianGL::Rasterization::Tiling
 			{
 				TileBins[i].clear();
 			}
-
-			Primitives.clear();
-			ProgramContexts.clear();
-			PrimitiveContextIndex.clear();
-		}
-
-		void BinPrimitive(const BinnedPrimitive& p_primitive, const ProgramContext& p_programContext)
-		{
-			if (p_primitive.MaxX < p_primitive.MinX || p_primitive.MaxY < p_primitive.MinY)
-			{
-				return;
-			}
-
-			uint32_t primitiveIndex = static_cast<uint32_t>(Primitives.size());
-
-			Primitives.push_back(p_primitive);
-
-			if (p_primitive.ActiveProgram)
-			{
-				PrimitiveContextIndex.push_back(static_cast<uint32_t>(ProgramContexts.size()));
-				ProgramContexts.push_back(p_programContext);
-			}
-			else
-			{
-				PrimitiveContextIndex.push_back(UINT32_MAX);
-			}
-
-			uint32_t minTileX = static_cast<uint32_t>(p_primitive.MinX) / TILE_SIZE;
-			uint32_t minTileY = static_cast<uint32_t>(p_primitive.MinY) / TILE_SIZE;
-			uint32_t maxTileX = std::min(static_cast<uint32_t>(p_primitive.MaxX) / TILE_SIZE, NumTilesX - 1);
-			uint32_t maxTileY = std::min(static_cast<uint32_t>(p_primitive.MaxY) / TILE_SIZE, NumTilesY - 1);
-
-			for (uint32_t tileY = minTileY; tileY <= maxTileY; ++tileY)
-			{
-				for (uint32_t tileX = minTileX; tileX <= maxTileX; ++tileX)
-				{
-					TileBins[tileY * NumTilesX + tileX].push_back(primitiveIndex);
-				}
-			}
 		}
 
 		void Flush(RasterizeCallback p_callback, ObsidianGL::Buffers::ColorBuffer* p_colorBuffer)
 		{
-			if (Primitives.empty())
-			{
-				if (DebugEnabled && p_colorBuffer)
-				{
-					DrawDebugOverlay(p_colorBuffer);
-				}
-
-				ClearBins();
-
-				return;
-			}
 
 			ActiveTiles.clear();
 
@@ -177,6 +137,7 @@ namespace ObsidianGL::Rasterization::Tiling
 
 				auto processTile = [this, p_callback](uint32_t p_taskIndex)
 					{
+
 						uint32_t tileIndex = ActiveTiles[p_taskIndex];
 
 						uint32_t tileX = tileIndex % NumTilesX;
@@ -187,12 +148,9 @@ namespace ObsidianGL::Rasterization::Tiling
 						int32_t tileMaxX = std::min(tileMinX + static_cast<int32_t>(TILE_SIZE) - 1, static_cast<int32_t>(FrameBufferWidth - 1));
 						int32_t tileMaxY = std::min(tileMinY + static_cast<int32_t>(TILE_SIZE) - 1, static_cast<int32_t>(FrameBufferHeight - 1));
 
-						for (uint32_t primitiveIndex : TileBins[tileIndex])
+						for (const TileReference& reference : TileBins[tileIndex])
 						{
-							uint32_t contextIndex = PrimitiveContextIndex[primitiveIndex];
-							const ProgramContext* programContext = (contextIndex != UINT32_MAX) ? &ProgramContexts[contextIndex] : nullptr;
-
-							p_callback(Primitives[primitiveIndex], programContext, tileMinX, tileMinY, tileMaxX, tileMaxY);
+							p_callback(reference.PrimitiveIndex, tileMinX, tileMinY, tileMaxX, tileMaxY);
 						}
 					};
 

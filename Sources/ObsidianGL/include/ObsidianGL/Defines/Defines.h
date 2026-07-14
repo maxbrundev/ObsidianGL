@@ -100,3 +100,4 @@ constexpr uint16_t OGL_FLOAT_TYPE = 0x1406;
 constexpr uint8_t OGL_MAX_TEXTURE_UNITS = 16;
 constexpr uint8_t OGL_MAX_UNIFORM_SLOTS = 16;
 constexpr uint8_t OGL_MAX_VARYING_SLOTS = 8;
+constexpr uint32_t OGL_MAX_VARYING_FLOATS = 32;

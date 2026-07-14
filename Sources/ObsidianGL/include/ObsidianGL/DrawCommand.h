@@ -3,12 +3,10 @@
 #include <cstdint>
 
 #include "ObsidianGL/Defines/Defines.h"
-#include "ObsidianGL/FixedFunctionState.h"
-#include "ObsidianGL/UniformBlock.h"
 
-namespace ObsidianGL::Programs
+namespace ObsidianGL::Shading
 {
-	class Program;
+	struct Shader;
 }
 
 namespace ObsidianGL
@@ -25,10 +23,11 @@ namespace ObsidianGL
 
 		uint16_t Mode = OGL_TRIANGLES;
 
-		Programs::Program* ActiveProgram = nullptr;
-
-		uint32_t Textures[OGL_MAX_TEXTURE_UNITS] = {};
-		UniformBlock Uniforms;
+		const Shading::Shader* Shader = nullptr;
+		const void* Uniforms = nullptr;
+		const void* UBO = nullptr;
+		const void* SSBO = nullptr;
+		uint32_t SSBOCount = 0;
 
 		uint32_t Target = 0;
 
@@ -62,7 +61,5 @@ namespace ObsidianGL
 		int32_t ViewportY = 0;
 		uint32_t ViewportWidth = 0;
 		uint32_t ViewportHeight = 0;
-
-		FixedFunctionState FixedFunctionState;
 	};
 }

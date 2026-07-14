@@ -1,35 +1,34 @@
 #pragma once
 
-#include <OnyxEngine/Rendering/Data/PipelineState.h>
-#include <OnyxEngine/Rendering/Passes/ARenderPass.h>
-#include <OnyxEngine/Rendering/Passes/DebugPass.h>
+#include <OnyxRendering/Data/PipelineState.h>
+#include <OnyxRendering/Core/ARenderPass.h>
+#include <OnyxCore/Rendering/Passes/DebugPass.h>
 
 #include "Game/Rendering/ChunkRenderer.h"
 #include "Game/Rendering/WorldRenderContext.h"
 
 namespace Game::Rendering
 {
-	class WorldOpaquePass : public OnyxEngine::Rendering::Passes::ARenderPass
+	class WorldOpaquePass : public OnyxRendering::Core::ARenderPass
 	{
 	public:
-		WorldOpaquePass(OnyxEngine::Rendering::Renderer& p_renderer, WorldRenderContext& p_context);
+		WorldOpaquePass(OnyxRendering::Core::Renderer& p_renderer, WorldRenderContext& p_context);
 		~WorldOpaquePass() override = default;
 
 		void Initialize();
 		void Shutdown();
 
-		void SetDebugPass(OnyxEngine::Rendering::Passes::DebugPass* p_debugPass) { m_debugPass = p_debugPass; }
-
-		void OnBeginFrame(const OnyxEngine::Rendering::FrameInfo& p_frameInfo) override {}
-		void OnEndFrame() override {}
-		void Draw(OnyxEngine::Rendering::Data::PipelineState p_pso, OnyxEngine::SceneSystem::AScene* p_scene) override;
+		void SetDebugPass(OnyxCore::Rendering::Passes::DebugPass* p_debugPass) { m_debugPass = p_debugPass; }
 
 		ChunkRenderer& GetChunkRenderer() { return m_chunkRenderer; }
+
+	protected:
+		void Draw(OnyxRendering::Data::PipelineState p_pipelineState) override;
 
 	private:
 		WorldRenderContext& m_context;
 		ChunkRenderer m_chunkRenderer;
-		OnyxEngine::Rendering::Passes::DebugPass* m_debugPass = nullptr;
-		OnyxEngine::Rendering::Data::PipelineState m_opaqueState;
+		OnyxCore::Rendering::Passes::DebugPass* m_debugPass = nullptr;
+		OnyxRendering::Data::PipelineState m_opaqueState;
 	};
 }

@@ -4,21 +4,31 @@
 
 #include <glm/vec3.hpp>
 
-#include <OnyxEngine/Debug/Logger.h>
-#include <OnyxEngine/Rendering/FrameInfo.h>
-#include <OnyxEngine/Rendering/PassOrder.h>
+#include <OnyxDebug/Logger.h>
+#include <OnyxRendering/Data/FrameDescriptor.h>
+#include <OnyxRendering/Features/FrameInfoRenderFeature.h>
+#include <OnyxRendering/Features/EngineBufferRenderFeature.h>
+#include <OnyxRendering/Features/LightingRenderFeature.h>
+#include <OnyxRendering/Settings/PassOrder.h>
+#include <OnyxCore/Rendering/Passes/OpaquePass.h>
 
 #include "Game/Rendering/WorldTransparentPass.h"
 
-Game::Core::Game::Game(OnyxEngine::Core::Context& p_context) :
+Game::Core::Game::Game(OnyxCore::Context& p_context) :
 m_context(p_context),
 m_sceneRenderer(*p_context.Driver, *p_context.Display)
 {
 	SDL_SetAppMetadata("MinecraftClone", "0.1", "com.obsidianGL.minecraft");
 
-	auto& opaquePass = m_sceneRenderer.AddPass<Rendering::WorldOpaquePass>("WorldOpaque", OnyxEngine::Rendering::Settings::PassOrder::Opaque, m_worldContext);
-	m_sceneRenderer.AddPass<Rendering::WorldTransparentPass>("WorldTransparent", OnyxEngine::Rendering::Settings::PassOrder::Transparent, m_worldContext);
-	auto& debugPass = m_sceneRenderer.AddPass<OnyxEngine::Rendering::Passes::DebugPass>("Debug", OnyxEngine::Rendering::Settings::PassOrder::Debug);
+	m_sceneRenderer.AddPass<OnyxCore::Rendering::Passes::OpaquePass>("SceneOpaque", OnyxRendering::Settings::PassOrder::Background);
+
+	auto& opaquePass = m_sceneRenderer.AddPass<Rendering::WorldOpaquePass>("WorldOpaque", OnyxRendering::Settings::PassOrder::Opaque, m_worldContext);
+	m_sceneRenderer.AddPass<Rendering::WorldTransparentPass>("WorldTransparent", OnyxRendering::Settings::PassOrder::Transparent, m_worldContext);
+	auto& debugPass = m_sceneRenderer.AddPass<OnyxCore::Rendering::Passes::DebugPass>("Debug", OnyxRendering::Settings::PassOrder::Debug);
+
+	m_sceneRenderer.AddFeature<OnyxRendering::Features::EngineBufferRenderFeature>();
+	m_sceneRenderer.AddFeature<OnyxRendering::Features::LightingRenderFeature>();
+	m_sceneRenderer.AddFeature<OnyxRendering::Features::FrameInfoRenderFeature>();
 
 	m_worldOpaquePass = &opaquePass;
 	m_debugPass = &debugPass;
@@ -83,12 +93,14 @@ void Game::Core::Game::OnEvent(SDL_Event& p_event)
 
 void Game::Core::Game::PreUpdate()
 {
+
 	m_context.Device->PollEvents();
 }
 
 void Game::Core::Game::Update(float p_deltaTime)
 {
-	OnyxEngine::SceneSystem::AScene* scene = m_context.SceneManager.GetCurrentScene();
+
+	OnyxCore::SceneSystem::AScene* scene = m_context.SceneManager.GetCurrentScene();
 
 	if (!scene)
 	{
@@ -107,30 +119,31 @@ void Game::Core::Game::Update(float p_deltaTime)
 
 void Game::Core::Game::PostUpdate()
 {
+
 	m_sceneRenderer.DisplayCompose();
 	m_sceneRenderer.DisplayPresent();
 	m_context.InputManager->Clear();
 }
 
-void Game::Core::Game::RenderScene(OnyxEngine::SceneSystem::AScene& p_scene)
+void Game::Core::Game::RenderScene(OnyxCore::SceneSystem::AScene& p_scene)
 {
+
 	const auto [windowWidth, windowHeight] = m_context.Window->GetSize();
 
-	OnyxEngine::Rendering::FrameInfo frameInfo;
+	OnyxRendering::Data::FrameDescriptor frameInfo;
 	frameInfo.Width = static_cast<uint16_t>(windowWidth);
 	frameInfo.Height = static_cast<uint16_t>(windowHeight);
 	frameInfo.Camera = p_scene.GetCamera();
 	frameInfo.CameraPosition = p_scene.GetCameraPosition();
-	frameInfo.CameraRotation = p_scene.GetCameraRotation();
 
 	m_sceneRenderer.BeginFrame(frameInfo);
-	m_sceneRenderer.DrawFrame(&p_scene);
+	m_sceneRenderer.DrawScene(&p_scene);
 	m_sceneRenderer.EndFrame();
 }
 
 void Game::Core::Game::UpdateWindowTitle()
 {
-	const glm::vec3& position = m_worldScene->GetCameraPosition();
+	const glm::vec3 position = m_worldScene->GetCameraPosition();
 
 	std::string title = "MinecraftClone (";
 	title += m_worldContext.UseProgram ? "Program" : "Fixed-Function";

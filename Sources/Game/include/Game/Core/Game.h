@@ -4,10 +4,10 @@
 
 #include <SDL3/SDL.h>
 
-#include <OnyxEngine/Core/Context.h>
-#include <OnyxEngine/Rendering/Passes/DebugPass.h>
-#include <OnyxEngine/Rendering/SceneRenderer.h>
-#include <OnyxEngine/Tools/Time/FPSCounter.h>
+#include <OnyxCore/Context.h>
+#include <OnyxCore/Rendering/Passes/DebugPass.h>
+#include <OnyxCore/Rendering/SceneRenderer.h>
+#include <OnyxTools/Time/FPSCounter.h>
 
 #include "Game/Rendering/WorldOpaquePass.h"
 #include "Game/Rendering/WorldRenderContext.h"
@@ -18,7 +18,7 @@ namespace Game::Core
 	class Game
 	{
 	public:
-		Game(OnyxEngine::Core::Context& p_context);
+		Game(OnyxCore::Context& p_context);
 		~Game();
 
 		Game(const Game&) = delete;
@@ -31,19 +31,19 @@ namespace Game::Core
 		void PostUpdate();
 
 	private:
-		void RenderScene(OnyxEngine::SceneSystem::AScene& p_scene);
+		void RenderScene(OnyxCore::SceneSystem::AScene& p_scene);
 		void UpdateWindowTitle();
 
 	private:
-		OnyxEngine::Core::Context& m_context;
-		OnyxEngine::Rendering::SceneRenderer m_sceneRenderer;
+		OnyxCore::Context& m_context;
+		OnyxCore::Rendering::SceneRenderer m_sceneRenderer;
 
 		std::unique_ptr<SceneSystem::WorldScene> m_worldScene;
 		Rendering::WorldRenderContext m_worldContext;
 
 		Rendering::WorldOpaquePass* m_worldOpaquePass = nullptr;
-		OnyxEngine::Rendering::Passes::DebugPass* m_debugPass = nullptr;
+		OnyxCore::Rendering::Passes::DebugPass* m_debugPass = nullptr;
 
-		OnyxEngine::Tools::Time::FPSCounter m_fpsCounter;
+		OnyxTools::Time::FPSCounter m_fpsCounter;
 	};
 }

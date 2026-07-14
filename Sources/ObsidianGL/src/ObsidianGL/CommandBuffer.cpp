@@ -1,7 +1,5 @@
 #include "ObsidianGL/CommandBuffer.h"
 
-#include <cstring>
-
 namespace ObsidianGL
 {
 	void CommandBuffer::Begin()
@@ -10,14 +8,15 @@ namespace ObsidianGL
 		m_recording = true;
 
 		m_pipelineState = PipelineState{};
-		m_fixedFunctionState = FixedFunctionState{};
 		m_viewportX = 0;
 		m_viewportY = 0;
 		m_viewportWidth = 0;
 		m_viewportHeight = 0;
-		m_program = nullptr;
-		std::memset(m_textures, 0, sizeof(m_textures));
-		m_uniforms = UniformBlock{};
+		m_shader = nullptr;
+		m_uniforms = nullptr;
+		m_ubo = nullptr;
+		m_ssbo = nullptr;
+		m_ssboCount = 0;
 		m_vertexBuffer = 0;
 		m_indexBuffer = 0;
 		m_renderTarget = 0;
@@ -36,14 +35,6 @@ namespace ObsidianGL
 		}
 	}
 
-	void CommandBuffer::SetFixedFunction(const FixedFunctionState& p_fixedFunction)
-	{
-		if (m_recording)
-		{
-			m_fixedFunctionState = p_fixedFunction;
-		}
-	}
-
 	void CommandBuffer::SetViewport(int32_t p_x, int32_t p_y, uint32_t p_width, uint32_t p_height)
 	{
 		if (!m_recording)
@@ -57,19 +48,36 @@ namespace ObsidianGL
 		m_viewportHeight = p_height;
 	}
 
-	void CommandBuffer::SetProgram(Programs::Program* p_program)
+	void CommandBuffer::SetShader(const Shading::Shader* p_shader)
 	{
 		if (m_recording)
 		{
-			m_program = p_program;
+			m_shader = p_shader;
 		}
 	}
 
-	void CommandBuffer::SetTexture(uint8_t p_slot, uint32_t p_textureId)
+	void CommandBuffer::SetUniforms(const void* p_uniforms)
 	{
-		if (m_recording && p_slot < OGL_MAX_TEXTURE_UNITS)
+		if (m_recording)
 		{
-			m_textures[p_slot] = p_textureId;
+			m_uniforms = p_uniforms;
+		}
+	}
+
+	void CommandBuffer::SetUBO(const void* p_ubo)
+	{
+		if (m_recording)
+		{
+			m_ubo = p_ubo;
+		}
+	}
+
+	void CommandBuffer::SetSSBO(const void* p_ssbo, uint32_t p_count)
+	{
+		if (m_recording)
+		{
+			m_ssbo = p_ssbo;
+			m_ssboCount = p_count;
 		}
 	}
 
@@ -94,38 +102,6 @@ namespace ObsidianGL
 		if (m_recording)
 		{
 			m_renderTarget = p_target;
-		}
-	}
-
-	void CommandBuffer::SetUniform(uint8_t p_slot, float p_value)
-	{
-		if (m_recording)
-		{
-			m_uniforms.Set(p_slot, p_value);
-		}
-	}
-
-	void CommandBuffer::SetUniform(uint8_t p_slot, const glm::vec3& p_value)
-	{
-		if (m_recording)
-		{
-			m_uniforms.Set(p_slot, p_value);
-		}
-	}
-
-	void CommandBuffer::SetUniform(uint8_t p_slot, const glm::vec4& p_value)
-	{
-		if (m_recording)
-		{
-			m_uniforms.Set(p_slot, p_value);
-		}
-	}
-
-	void CommandBuffer::SetUniform(uint8_t p_slot, const glm::mat4& p_value)
-	{
-		if (m_recording)
-		{
-			m_uniforms.Set(p_slot, p_value);
 		}
 	}
 
@@ -230,14 +206,13 @@ namespace ObsidianGL
 		command.ViewportWidth = m_viewportWidth;
 		command.ViewportHeight = m_viewportHeight;
 
-		command.ActiveProgram = m_program;
-
-		std::memcpy(command.Textures, m_textures, sizeof(m_textures));
+		command.Shader = m_shader;
 		command.Uniforms = m_uniforms;
+		command.UBO = m_ubo;
+		command.SSBO = m_ssbo;
+		command.SSBOCount = m_ssboCount;
 
 		command.Target = m_renderTarget;
-
-		command.FixedFunctionState = m_fixedFunctionState;
 
 		return command;
 	}

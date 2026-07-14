@@ -22,7 +22,7 @@ namespace ObsidianGL::Threading
 		std::function<void(uint32_t)> TaskFunc;
 		uint32_t TaskCount = 0;
 		std::atomic<uint32_t> NextTask{ 0 };
-		std::atomic<uint32_t> CompletedTasks{ 0 };
+		uint32_t ActiveWorkers = 0;
 		uint64_t Generation = 0;
 
 		bool ShutdownFlag = false;
@@ -83,7 +83,7 @@ namespace ObsidianGL::Threading
 				TaskFunc = p_func;
 				TaskCount = p_taskCount;
 				NextTask.store(0, std::memory_order_release);
-				CompletedTasks.store(0, std::memory_order_release);
+				ActiveWorkers = static_cast<uint32_t>(Workers.size());
 				++Generation;
 			}
 
@@ -95,10 +95,8 @@ namespace ObsidianGL::Threading
 
 			ConditionDone.wait(lock, [this]()
 				{
-					return CompletedTasks.load(std::memory_order_acquire) >= TaskCount;
+					return ActiveWorkers == 0;
 				});
-
-			TaskCount = 0;
 		}
 
 		uint32_t GetThreadCount() const
@@ -117,14 +115,6 @@ namespace ObsidianGL::Threading
 					break;
 
 				TaskFunc(index);
-
-				uint32_t completed = CompletedTasks.fetch_add(1, std::memory_order_acq_rel) + 1;
-
-				if (completed >= TaskCount)
-				{
-					std::lock_guard<std::mutex> lock(Mutex);
-					ConditionDone.notify_one();
-				}
 			}
 		}
 
@@ -148,6 +138,17 @@ namespace ObsidianGL::Threading
 				}
 
 				DrainTasks();
+
+				{
+					std::lock_guard<std::mutex> lock(Mutex);
+
+					--ActiveWorkers;
+
+					if (ActiveWorkers == 0)
+					{
+						ConditionDone.notify_all();
+					}
+				}
 			}
 		}
 	};

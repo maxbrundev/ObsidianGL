@@ -3,7 +3,7 @@
 // #define OBSIDIAN_FORCE_SCALAR
 // #define OBSIDIAN_FORCE_SSE
 // #define OBSIDIAN_FORCE_SSE41
-// #define OBSIDIAN_FORCE_AVX2
+#define OBSIDIAN_FORCE_AVX2
 
 #define OBSIDIAN_USE_TILE_RASTERIZATION
 
@@ -24,10 +24,4 @@
 #define OBSIDIAN_USE_SSE
 #endif
 
-#if defined(OBSIDIAN_USE_AVX2)
 #include <immintrin.h>
-#elif defined(OBSIDIAN_USE_SSE41)
-#include <smmintrin.h>
-#elif defined(OBSIDIAN_USE_SSE)
-#include <emmintrin.h>
-#endif

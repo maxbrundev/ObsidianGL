@@ -2,56 +2,67 @@
 
 #include <glm/glm.hpp>
 
-#include <OnyxEngine/Resources/IProgram.h>
+#include <ObsidianGL/PipelineVertex.h>
+#include <ObsidianGL/Shading/Math.h>
+#include <ObsidianGL/Shading/Sampler.h>
+
+#include <OnyxRendering/Resources/AProgram.h>
+#include <OnyxRendering/Data/EngineUBO.h>
 
 namespace Game::Resources::Shaders
 {
-	class TerrainShader : public OnyxEngine::Resources::IProgram
+	class TerrainShader : public OnyxRendering::Resources::AProgram<TerrainShader, OnyxRendering::Data::EngineUBO>
 	{
 	public:
-		static constexpr uint8_t U_MVP = 0;
-		static constexpr uint8_t V_UV = 0;
-		static constexpr uint8_t V_COLOR = 1;
+		struct Uniforms
+		{
+			glm::mat4 MVP = glm::mat4(1.0f);
+			ObsidianGL::Shading::Sampler2D Diffuse;
+		};
+
+		template<typename T>
+		struct Varyings
+		{
+			ObsidianGL::Shading::Vec2<T> UV;
+			ObsidianGL::Shading::Vec4<T> Color;
+		};
+
+		static glm::vec4 Vertex(const ObsidianGL::PipelineVertex& p_vertex, const Uniforms& p_uniforms, const OnyxRendering::Data::EngineUBO& p_ubo, Varyings<float>& p_out)
+		{
+			p_out.UV = ObsidianGL::Shading::Vec2<float>(p_vertex.TexCoord.x, p_vertex.TexCoord.y);
+			p_out.Color = ObsidianGL::Shading::Vec4<float>(p_vertex.Color);
+
+			return p_uniforms.MVP * glm::vec4(p_vertex.Position, 1.0f);
+		}
+
+		template<typename T>
+		static ObsidianGL::Shading::Vec4<T> Fragment(const Varyings<T>& p_in, const Uniforms& p_uniforms, const OnyxRendering::Data::EngineUBO& p_ubo)
+		{
+			using namespace ObsidianGL::Shading;
+
+			const Vec4<T> texel = p_uniforms.Diffuse.Sample(p_in.UV);
+
+			const T keep = Step(0.5f, texel.W);
+
+			const T red = p_in.Color.X * texel.X;
+			const T green = p_in.Color.Y * texel.Y;
+			const T blue = p_in.Color.Z * texel.Z;
+			T alpha = p_in.Color.W * texel.W;
+
+			alpha = alpha * keep - (T(1.0f) - keep);
+
+			return Vec4<T>(red, green, blue, alpha);
+		}
 
 		const std::vector<UniformDef>& GetUniformLayout() const override
 		{
 			static const std::vector<UniformDef> layout =
 			{
-				{ "uMVP", U_MVP, OnyxEngine::Rendering::Settings::EUniformType::MAT4, std::make_any<glm::mat4>(1.0f) }
+				DefineUniform("uMVP", &Uniforms::MVP),
+				DefineUniform("uDiffuse", &Uniforms::Diffuse)
 			};
 
 			return layout;
-		}
-
-		glm::vec4 VertexShader(const ObsidianGL::PipelineVertex& p_vertex, const ObsidianGL::UniformBlock& p_uniforms, ObsidianGL::Programs::ShaderContext& p_context) override
-		{
-			p_context.SetVarying(V_UV, glm::vec4(p_vertex.TexCoord, 0.0f, 0.0f));
-			p_context.SetVarying(V_COLOR, p_vertex.Color);
-
-			return p_uniforms.GetMat4(U_MVP) * glm::vec4(p_vertex.Position, 1.0f);
-		}
-
-		glm::vec4 FragmentShader(const ObsidianGL::UniformBlock& p_uniforms, ObsidianGL::Programs::ShaderContext& p_context) override
-		{
-			glm::vec2 uv = glm::vec2(p_context.GetVarying(V_UV));
-
-			glm::vec4 color = p_context.GetVarying(V_COLOR);
-			glm::vec4 texel = p_context.SampleTexture(0, uv);
-
-			if (texel.a < 0.5f)
-				return glm::vec4(0.0f, 0.0f, 0.0f, -1.0f);
-
-			return glm::vec4(
-				color.r * texel.r,
-				color.g * texel.g,
-				color.b * texel.b,
-				color.a * texel.a
-			);
-		}
-
-		uint8_t GetVaryingCount() const override
-		{
-			return 2;
 		}
 	};
 }

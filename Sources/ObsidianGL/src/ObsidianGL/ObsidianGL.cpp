@@ -1,10 +1,13 @@
 #include "ObsidianGL/ObsidianGL.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 #include <glm/gtc/type_ptr.hpp>
+
 
 #include "ObsidianGL/API/SIMDConfig.h"
 
@@ -22,10 +25,15 @@
 
 #include "ObsidianGL/BufferObject.h"
 #include "ObsidianGL/CommandBuffer.h"
-#include "ObsidianGL/Programs/Program.h"
+#include "ObsidianGL/Shading/Math.h"
+#include "ObsidianGL/Shading/Span.h"
+#include "ObsidianGL/Shading/Sampler.h"
+#include "ObsidianGL/Shading/Shader.h"
 #include "ObsidianGL/RenderTarget.h"
 #include "ObsidianGL/ResourcePool.h"
 #include "ObsidianGL/PipelineVertex.h"
+#include "ObsidianGL/Rasterization/RasterizationState.h"
+#include "ObsidianGL/Rasterization/TriangleSetup.h"
 #include "ObsidianGL/Rasterization/Tiling/TileRasterizer.h"
 
 namespace
@@ -66,192 +74,184 @@ namespace
 		uint32_t BoundTextureId = 0;
 	};
 
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-	thread_local bool tileClipActive = false;
-	thread_local int32_t tileClipMinX = 0;
-	thread_local int32_t tileClipMinY = 0;
-	thread_local int32_t tileClipMaxX = 0;
-	thread_local int32_t tileClipMaxY = 0;
+	thread_local ObsidianGL::Rasterization::RasterizationState currentRasterizationState;
+	thread_local uint32_t currentVaryingFloatCount = 0;
 
-	thread_local const ObsidianGL::Graphics::Texture* tileTextureOverride = nullptr;
-	thread_local bool tileDepthTestOverride = false;
-	thread_local bool tileDepthWriteOverride = false;
-	thread_local bool tileBlendOverride = false;
-	thread_local uint16_t tileBlendSourceOverride = OGL_ONE;
-	thread_local uint16_t tileBlendDestinationOverride = OGL_ZERO;
-	thread_local bool tileColorMaskROverride = true;
-	thread_local bool tileColorMaskGOverride = true;
-	thread_local bool tileColorMaskBOverride = true;
-	thread_local bool tileColorMaskAOverride = true;
+	thread_local RenderContext currentRenderContext;
 
-	thread_local ObsidianGL::Programs::Program* tileProgramOverride = nullptr;
-	thread_local const ObsidianGL::UniformBlock* tileUniformsOverride = nullptr;
-	thread_local ObsidianGL::Programs::VaryingStorage tileVaryingsOverride;
-	thread_local const ObsidianGL::Graphics::Texture* const* tileResolvedTexturesOverride = nullptr;
-	thread_local uint8_t tileResolvedTextureCountOverride = 0;
-
-	thread_local bool tileCullEnabledOverride = true;
-	thread_local uint16_t tileCullFaceOverride = OGL_BACK;
-	thread_local uint16_t tileFrontFaceOverride = OGL_CCW;
-	thread_local uint16_t tileDepthFuncOverride = OGL_LESS;
-	thread_local bool tileAlphaTestEnabledOverride = false;
-	thread_local uint16_t tileAlphaFuncOverride = OGL_ALWAYS;
-	thread_local float tileAlphaRefOverride = 0.0f;
-
-#define OBSIDIAN_TILE_CLIP_MIN_X (tileClipActive ? tileClipMinX : 0)
-#define OBSIDIAN_TILE_CLIP_MIN_Y (tileClipActive ? tileClipMinY : 0)
-#define OBSIDIAN_TILE_CLIP_MAX_X (tileClipActive ? tileClipMaxX : static_cast<int32_t>(width - 1))
-#define OBSIDIAN_TILE_CLIP_MAX_Y (tileClipActive ? tileClipMaxY : static_cast<int32_t>(height - 1))
-#else
-#define OBSIDIAN_TILE_CLIP_MIN_X 0
-#define OBSIDIAN_TILE_CLIP_MIN_Y 0
-#define OBSIDIAN_TILE_CLIP_MAX_X static_cast<int32_t>(width - 1)
-#define OBSIDIAN_TILE_CLIP_MAX_Y static_cast<int32_t>(height - 1)
-#endif
-
-	ObsidianGL::Programs::Program* currentProgram = nullptr;
-	const ObsidianGL::UniformBlock* currentUniforms = nullptr;
-	ObsidianGL::Programs::VaryingStorage currentVaryings;
-	const ObsidianGL::Graphics::Texture* const* currentResolvedTextures = nullptr;
-	uint8_t currentResolvedTextureCount = 0;
-
-	RenderContext currentRenderContext;
+	ObsidianGL::Buffers::ColorBuffer* frameRasterColorBuffer = nullptr;
+	ObsidianGL::Buffers::DepthBuffer* frameRasterDepthBuffer = nullptr;
+	int32_t frameRasterViewportX = 0;
+	int32_t frameRasterViewportY = 0;
+	uint32_t frameRasterViewportWidth = 0;
+	uint32_t frameRasterViewportHeight = 0;
+	float frameRasterPointSize = 1.0f;
+	float frameRasterLineWidth = 1.0f;
 
 	ObsidianGL::Managers::TextureManager textureManager;
 
 	ObsidianGL::ResourcePool<ObsidianGL::BufferObject> bufferPool;
 	ObsidianGL::ResourcePool<ObsidianGL::RenderTarget> renderTargetPool;
 
+	constexpr uint32_t MAX_UNIFORM_BINDINGS = 8;
+	uint32_t uniformBufferBindings[MAX_UNIFORM_BINDINGS] = {};
+
+	constexpr uint32_t MAX_SHADER_STORAGE_BINDINGS = 8;
+	uint32_t shaderStorageBufferBindings[MAX_SHADER_STORAGE_BINDINGS] = {};
+
 	ObsidianGL::Rasterization::Tiling::TileRasterizer tileRasterizerInstance;
 
-	ObsidianGL::Programs::Program* GetActiveProgram()
-	{
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
+	struct TileEntry
+	{
+		uint32_t Tile;
+		ObsidianGL::Rasterization::Tiling::TileReference Reference;
+	};
+
+	struct WorkerBin
+	{
+		std::vector<TileEntry> TileEntries;
+		uint64_t ResetGeneration = 0;
+	};
+
+	std::vector<ObsidianGL::Rasterization::Tiling::BinnedPrimitive> framePrimitives;
+	std::vector<float> frameVaryingPool;
+	std::atomic<uint32_t> framePrimitiveCount{ 0 };
+	std::atomic<uint32_t> frameVaryingCount{ 0 };
+
+	std::vector<WorkerBin*> workerBins;
+	std::mutex workerBinsMutex;
+	uint64_t frameGeneration = 1;
+	uint32_t frameDrawIndex = 0;
+
+	thread_local WorkerBin* currentBin = nullptr;
+	thread_local uint32_t currentDrawIndex = 0;
+
+	thread_local uint32_t currentPrimitiveCursor = 0;
+	thread_local uint32_t currentPrimitiveLimit = 0;
+	thread_local uint32_t currentVaryingCursor = 0;
+	thread_local uint32_t currentVaryingLimit = 0;
+
+	WorkerBin& AcquireThreadBin()
+	{
+		if (!currentBin)
 		{
-			return tileProgramOverride;
+			WorkerBin* bin = new WorkerBin();
+
+			std::lock_guard<std::mutex> lock(workerBinsMutex);
+			workerBins.push_back(bin);
+			currentBin = bin;
 		}
-#endif
-		return currentProgram;
+
+		if (currentBin->ResetGeneration != frameGeneration)
+		{
+			currentBin->TileEntries.clear();
+			currentBin->ResetGeneration = frameGeneration;
+		}
+
+		return *currentBin;
 	}
 
-	const ObsidianGL::UniformBlock* GetActiveUniforms()
+	void ClaimFrameSlots(uint32_t p_maxPrimitives, uint32_t p_varyingFloatCount)
 	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileUniformsOverride;
-		}
-#endif
-		return currentUniforms;
+		currentPrimitiveCursor = framePrimitiveCount.fetch_add(p_maxPrimitives, std::memory_order_relaxed);
+		currentPrimitiveLimit = currentPrimitiveCursor + p_maxPrimitives;
+
+		const uint32_t maxVaryings = p_maxPrimitives * 3 * p_varyingFloatCount;
+		currentVaryingCursor = frameVaryingCount.fetch_add(maxVaryings, std::memory_order_relaxed);
+		currentVaryingLimit = currentVaryingCursor + maxVaryings;
 	}
 
-	ObsidianGL::Programs::VaryingStorage& GetActiveVaryings()
+	uint32_t AppendFrameVaryings(const float* const* p_sources, uint32_t p_vertexCount, uint32_t p_floatCount)
 	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
+		const uint32_t total = p_floatCount * p_vertexCount;
+
+		if (currentVaryingCursor + total > currentVaryingLimit || static_cast<size_t>(currentVaryingCursor) + total > frameVaryingPool.size())
 		{
-			return tileVaryingsOverride;
+			return UINT32_MAX;
 		}
-#endif
-		return currentVaryings;
+
+		const uint32_t offset = currentVaryingCursor;
+		currentVaryingCursor += total;
+
+		float* destination = frameVaryingPool.data() + offset;
+
+		for (uint32_t v = 0; v < p_vertexCount; ++v)
+		{
+			std::copy(p_sources[v], p_sources[v] + p_floatCount, destination + static_cast<size_t>(v) * p_floatCount);
+		}
+
+		return offset;
 	}
 
-	const ObsidianGL::Graphics::Texture* const* GetActiveResolvedTextures()
+	uint32_t AppendFrameVaryingsScaled(const float* const* p_sources, const float* p_scales, uint32_t p_vertexCount, uint32_t p_floatCount)
 	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
+		const uint32_t total = p_floatCount * p_vertexCount;
+
+		if (currentVaryingCursor + total > currentVaryingLimit || static_cast<size_t>(currentVaryingCursor) + total > frameVaryingPool.size())
 		{
-			return tileResolvedTexturesOverride;
+			return UINT32_MAX;
 		}
-#endif
-		return currentResolvedTextures;
+
+		const uint32_t offset = currentVaryingCursor;
+		currentVaryingCursor += total;
+
+		float* destination = frameVaryingPool.data() + offset;
+
+		for (uint32_t v = 0; v < p_vertexCount; ++v)
+		{
+			const float* source = p_sources[v];
+			const float scale = p_scales[v];
+			float* vertexDestination = destination + static_cast<size_t>(v) * p_floatCount;
+
+			for (uint32_t k = 0; k < p_floatCount; ++k)
+			{
+				vertexDestination[k] = source[k] * scale;
+			}
+		}
+
+		return offset;
 	}
 
-	uint8_t GetActiveResolvedTextureCount()
+	void EmitBinnedPrimitive(const ObsidianGL::Rasterization::Tiling::BinnedPrimitive& p_primitive)
 	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
+		if (p_primitive.MaxX < p_primitive.MinX || p_primitive.MaxY < p_primitive.MinY)
 		{
-			return tileResolvedTextureCountOverride;
+			return;
 		}
-#endif
-		return currentResolvedTextureCount;
+
+		if (p_primitive.VaryingOffset == UINT32_MAX)
+		{
+			return;
+		}
+
+		if (currentPrimitiveCursor >= currentPrimitiveLimit || currentPrimitiveCursor >= framePrimitives.size())
+		{
+			return;
+		}
+
+		const uint32_t index = currentPrimitiveCursor++;
+		framePrimitives[index] = p_primitive;
+
+		const ObsidianGL::Rasterization::Tiling::TileReference reference{ currentDrawIndex, index };
+
+		const uint32_t numTilesX = tileRasterizerInstance.NumTilesX;
+		const uint32_t minTileX = static_cast<uint32_t>(p_primitive.MinX) / ObsidianGL::Rasterization::Tiling::TILE_SIZE;
+		const uint32_t minTileY = static_cast<uint32_t>(p_primitive.MinY) / ObsidianGL::Rasterization::Tiling::TILE_SIZE;
+		const uint32_t maxTileX = std::min(static_cast<uint32_t>(p_primitive.MaxX) / ObsidianGL::Rasterization::Tiling::TILE_SIZE, numTilesX - 1);
+		const uint32_t maxTileY = std::min(static_cast<uint32_t>(p_primitive.MaxY) / ObsidianGL::Rasterization::Tiling::TILE_SIZE, tileRasterizerInstance.NumTilesY - 1);
+
+		WorkerBin& bin = *currentBin;
+
+		for (uint32_t tileY = minTileY; tileY <= maxTileY; ++tileY)
+		{
+			for (uint32_t tileX = minTileX; tileX <= maxTileX; ++tileX)
+			{
+				bin.TileEntries.push_back({ tileY * numTilesX + tileX, reference });
+			}
+		}
 	}
-
-	const ObsidianGL::Graphics::Texture* GetActiveTexture()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileTextureOverride;
-		}
 #endif
-
-		if (currentRenderContext.BoundTextureId == 0)
-		{
-			return nullptr;
-		}
-
-		const ObsidianGL::Graphics::Texture* texture = textureManager.Get(currentRenderContext.BoundTextureId);
-
-		return (texture && texture->Data) ? texture : nullptr;
-	}
-
-	bool IsDepthTestActive()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileDepthTestOverride;
-		}
-#endif
-		return (currentRenderContext.State & OGL_DEPTH_TEST) && currentRenderContext.CurrentDepthBuffer;
-	}
-
-	bool IsDepthWriteActive()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileDepthWriteOverride;
-		}
-#endif
-		return (currentRenderContext.State & OGL_DEPTH_WRITE) && currentRenderContext.CurrentDepthBuffer;
-	}
-
-	bool IsBlendActive()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileBlendOverride;
-		}
-#endif
-		return (currentRenderContext.State & OGL_BLEND) != 0;
-	}
-
-	uint16_t GetBlendSourceFactor()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileBlendSourceOverride;
-		}
-#endif
-		return currentRenderContext.BlendSource;
-	}
-
-	uint16_t GetBlendDestinationFactor()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileBlendDestinationOverride;
-		}
-#endif
-		return currentRenderContext.BlendDestination;
-	}
 
 	struct ColorMask
 	{
@@ -260,94 +260,6 @@ namespace
 		bool B;
 		bool A;
 	};
-
-	ColorMask GetColorMask()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return { .R = tileColorMaskROverride, .G = tileColorMaskGOverride, .B = tileColorMaskBOverride, .A = tileColorMaskAOverride };
-		}
-#endif
-		return { .R = currentRenderContext.ColorMaskR, .G = currentRenderContext.ColorMaskG, .B = currentRenderContext.ColorMaskB, .A = currentRenderContext.ColorMaskA };
-	}
-
-	bool IsCullFaceActive()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileCullEnabledOverride;
-		}
-#endif
-		return (currentRenderContext.State & OGL_CULL_FACE) != 0;
-	}
-
-	uint16_t GetCullFace()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileCullFaceOverride;
-		}
-#endif
-		return currentRenderContext.CullFace;
-	}
-
-	uint16_t GetFrontFace()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileFrontFaceOverride;
-		}
-#endif
-		return currentRenderContext.FrontFace;
-	}
-
-	uint16_t GetDepthFunc()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileDepthFuncOverride;
-		}
-#endif
-		return currentRenderContext.DepthFunc;
-	}
-
-	bool IsAlphaTestActive()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileAlphaTestEnabledOverride;
-		}
-#endif
-		return (currentRenderContext.State & OGL_ALPHA_TEST) != 0;
-	}
-
-	uint16_t GetAlphaFunc()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileAlphaFuncOverride;
-		}
-#endif
-		return currentRenderContext.AlphaFunc;
-	}
-
-	float GetAlphaRef()
-	{
-#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		if (tileClipActive)
-		{
-			return tileAlphaRefOverride;
-		}
-#endif
-		return currentRenderContext.AlphaRef;
-	}
 
 	inline float ComputeBlendFactor(uint16_t p_factor, float p_sourceComponent, float p_sourceAlpha, float p_destinationComponent, float p_destinationAlpha)
 	{
@@ -433,32 +345,35 @@ namespace
 		return static_cast<float>(currentRenderContext.ViewportY) + (1.0f - p_ndcY) * static_cast<float>(currentRenderContext.ViewportHeight) * 0.5f;
 	}
 
-	inline bool AlphaTestPasses(float p_alpha)
+	inline bool AlphaTestPasses(float p_alpha, uint16_t p_alphaFunc, float p_alphaReference)
 	{
-		if (!IsAlphaTestActive())
-		{
-			return true;
-		}
-
-		const float alphaReference = GetAlphaRef();
-
-		switch (GetAlphaFunc())
+		switch (p_alphaFunc)
 		{
 		case OGL_NEVER: return false;
-		case OGL_LESS: return p_alpha < alphaReference;
-		case OGL_EQUAL: return p_alpha == alphaReference;
-		case OGL_LEQUAL: return p_alpha <= alphaReference;
-		case OGL_GREATER: return p_alpha > alphaReference;
-		case OGL_NOTEQUAL: return p_alpha != alphaReference;
-		case OGL_GEQUAL: return p_alpha >= alphaReference;
+		case OGL_LESS: return p_alpha < p_alphaReference;
+		case OGL_EQUAL: return p_alpha == p_alphaReference;
+		case OGL_LEQUAL: return p_alpha <= p_alphaReference;
+		case OGL_GREATER: return p_alpha > p_alphaReference;
+		case OGL_NOTEQUAL: return p_alpha != p_alphaReference;
+		case OGL_GEQUAL: return p_alpha >= p_alphaReference;
 		case OGL_ALWAYS: return true;
 		default: return true;
 		}
 	}
 
-	inline bool DepthPassesScalar(float fragDepth, float storedDepth)
+	ObsidianGL::Geometry::BoundingBox2D FullFrameBounds()
 	{
-		switch (GetDepthFunc())
+		return {
+			0,
+			0,
+			static_cast<int32_t>(currentRenderContext.CurrentColorBuffer->Width - 1),
+			static_cast<int32_t>(currentRenderContext.CurrentColorBuffer->Height - 1)
+		};
+	}
+
+	inline bool DepthPassesScalar(float fragDepth, float storedDepth, uint16_t p_depthFunc)
+	{
+		switch (p_depthFunc)
 		{
 		case OGL_NEVER: return false;
 		case OGL_LESS: return fragDepth < storedDepth;
@@ -473,9 +388,9 @@ namespace
 	}
 
 #ifdef __AVX2__
-	inline __m256 DepthPassesAVX2(const __m256& fragDepth, const __m256& storedDepth)
+	inline __m256 DepthPassesAVX2(const __m256& fragDepth, const __m256& storedDepth, uint16_t p_depthFunc)
 	{
-		switch (GetDepthFunc())
+		switch (p_depthFunc)
 		{
 		case OGL_NEVER: return _mm256_setzero_ps();
 		case OGL_LESS: return _mm256_cmp_ps(fragDepth, storedDepth, _CMP_LT_OQ);
@@ -488,12 +403,121 @@ namespace
 		default: return _mm256_cmp_ps(fragDepth, storedDepth, _CMP_LT_OQ);
 		}
 	}
+
+	inline __m256 AlphaTestAVX2(const __m256& p_alpha, const __m256& p_alphaReference, uint16_t p_alphaFunc)
+	{
+		switch (p_alphaFunc)
+		{
+		case OGL_NEVER: return _mm256_setzero_ps();
+		case OGL_LESS: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_LT_OQ);
+		case OGL_EQUAL: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_EQ_OQ);
+		case OGL_LEQUAL: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_LE_OQ);
+		case OGL_GREATER: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_GT_OQ);
+		case OGL_NOTEQUAL: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_NEQ_OQ);
+		case OGL_GEQUAL: return _mm256_cmp_ps(p_alpha, p_alphaReference, _CMP_GE_OQ);
+		case OGL_ALWAYS: return _mm256_cmp_ps(p_alpha, p_alpha, _CMP_EQ_OQ);
+		default: return _mm256_cmp_ps(p_alpha, p_alpha, _CMP_EQ_OQ);
+		}
+	}
+
+	inline __m256 BarycentricInterpolateAVX2(const __m256& p_weightW, const __m256& p_weightU, const __m256& p_weightV, const __m256& p_value0, const __m256& p_value1, const __m256& p_value2)
+	{
+		return _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(p_weightW, p_value0), _mm256_mul_ps(p_weightU, p_value1)), _mm256_mul_ps(p_weightV, p_value2));
+	}
+
+	inline __m256 InRangeMaskAVX2(const __m256& p_value, const __m256& p_minimum, const __m256& p_maximum)
+	{
+		return _mm256_and_ps(_mm256_cmp_ps(p_value, p_minimum, _CMP_GE_OQ), _mm256_cmp_ps(p_value, p_maximum, _CMP_LE_OQ));
+	}
+
+	inline __m256 NotDiscardedMaskAVX2(const __m256& p_outputAlpha)
+	{
+		return _mm256_cmp_ps(p_outputAlpha, _mm256_setzero_ps(), _CMP_GE_OQ);
+	}
+
+	inline __m256 SaturateAVX2(const __m256& p_value)
+	{
+		return _mm256_min_ps(_mm256_max_ps(p_value, _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
+	}
+
+	inline void UnpackColorAVX2(const __m256i& p_packedColor, __m256& p_outRed, __m256& p_outGreen, __m256& p_outBlue, __m256& p_outAlpha)
+	{
+		const __m256 inverse255 = _mm256_set1_ps(1.0f / 255.0f);
+		const __m256i byteMask = _mm256_set1_epi32(0xFF);
+
+		p_outRed = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(p_packedColor, 24), byteMask)), inverse255);
+		p_outGreen = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(p_packedColor, 16), byteMask)), inverse255);
+		p_outBlue = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(p_packedColor, 8), byteMask)), inverse255);
+		p_outAlpha = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(p_packedColor, byteMask)), inverse255);
+	}
+
+	inline __m256i PackColorAVX2(const __m256& p_red, const __m256& p_green, const __m256& p_blue, const __m256& p_alpha)
+	{
+		const __m256 scale255 = _mm256_set1_ps(255.0f);
+
+		__m256i packedColor = _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(p_red, scale255)), 24);
+		packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(p_green, scale255)), 16));
+		packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(p_blue, scale255)), 8));
+		packedColor = _mm256_or_si256(packedColor, _mm256_cvtps_epi32(_mm256_mul_ps(p_alpha, scale255)));
+
+		return packedColor;
+	}
+
+	inline void BlendSourceAlphaAVX2(__m256& p_red, __m256& p_green, __m256& p_blue, __m256& p_alpha, const RGBA8* p_destination)
+	{
+		const __m256i destinationPacked = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_destination));
+
+		__m256 destinationRed;
+		__m256 destinationGreen;
+		__m256 destinationBlue;
+		__m256 destinationAlpha;
+
+		UnpackColorAVX2(destinationPacked, destinationRed, destinationGreen, destinationBlue, destinationAlpha);
+
+		const __m256 ones = _mm256_set1_ps(1.0f);
+		const __m256 oneMinusSourceAlpha = _mm256_sub_ps(ones, p_alpha);
+
+		p_red = _mm256_min_ps(ones, _mm256_add_ps(_mm256_mul_ps(p_red, p_alpha), _mm256_mul_ps(destinationRed, oneMinusSourceAlpha)));
+		p_green = _mm256_min_ps(ones, _mm256_add_ps(_mm256_mul_ps(p_green, p_alpha), _mm256_mul_ps(destinationGreen, oneMinusSourceAlpha)));
+		p_blue = _mm256_min_ps(ones, _mm256_add_ps(_mm256_mul_ps(p_blue, p_alpha), _mm256_mul_ps(destinationBlue, oneMinusSourceAlpha)));
+		p_alpha = _mm256_min_ps(ones, _mm256_add_ps(_mm256_mul_ps(p_alpha, p_alpha), _mm256_mul_ps(destinationAlpha, oneMinusSourceAlpha)));
+	}
+
+	inline void StoreColorMaskedAVX2(RGBA8* p_destination, const __m256i& p_packedColor, const __m256& p_insideMask, int p_insideBits)
+	{
+		if (p_insideBits == 0xFF)
+		{
+			_mm256_storeu_si256(reinterpret_cast<__m256i*>(p_destination), p_packedColor);
+
+			return;
+		}
+
+		const __m256 oldColors = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_destination)));
+		const __m256 blended = _mm256_blendv_ps(oldColors, _mm256_castsi256_ps(p_packedColor), p_insideMask);
+
+		_mm256_storeu_si256(reinterpret_cast<__m256i*>(p_destination), _mm256_castps_si256(blended));
+	}
+
+	inline void StoreDepthMaskedAVX2(Depth* p_destination, const __m256& p_depth, const __m256& p_insideMask, int p_insideBits)
+	{
+		if (p_insideBits == 0xFF)
+		{
+			_mm256_storeu_ps(p_destination, p_depth);
+
+			return;
+		}
+
+		const __m256 oldDepth = _mm256_loadu_ps(p_destination);
+		const __m256 newDepth = _mm256_blendv_ps(oldDepth, p_depth, p_insideMask);
+
+		_mm256_storeu_ps(p_destination, newDepth);
+	}
 #endif
 
-#ifdef __SSE2__
-	inline __m128 DepthPassesSSE(const __m128& fragDepth, const __m128& storedDepth)
+#if defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
+	inline __m128 DepthPassesSSE(const __m128& fragDepth, const __m128& storedDepth, uint16_t p_depthFunc)
 	{
-		switch (GetDepthFunc())
+		switch (p_depthFunc)
 		{
 		case OGL_NEVER: return _mm_setzero_ps();
 		case OGL_LESS: return _mm_cmplt_ps(fragDepth, storedDepth);
@@ -506,25 +530,140 @@ namespace
 		default: return _mm_cmplt_ps(fragDepth, storedDepth);
 		}
 	}
-#endif
 
-	void RasterizeTriangle3D_Scalar(const glm::vec4& p_vertex0, const glm::vec4& p_vertex1, const glm::vec4& p_vertex2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	inline __m128 AlphaTestSSE(const __m128& p_alpha, const __m128& p_alphaReference, uint16_t p_alphaFunc)
 	{
-		if (!currentRenderContext.CurrentColorBuffer)
+		switch (p_alphaFunc)
 		{
+		case OGL_NEVER: return _mm_setzero_ps();
+		case OGL_LESS: return _mm_cmplt_ps(p_alpha, p_alphaReference);
+		case OGL_EQUAL: return _mm_cmpeq_ps(p_alpha, p_alphaReference);
+		case OGL_LEQUAL: return _mm_cmple_ps(p_alpha, p_alphaReference);
+		case OGL_GREATER: return _mm_cmpgt_ps(p_alpha, p_alphaReference);
+		case OGL_NOTEQUAL: return _mm_cmpneq_ps(p_alpha, p_alphaReference);
+		case OGL_GEQUAL: return _mm_cmpge_ps(p_alpha, p_alphaReference);
+		case OGL_ALWAYS: return _mm_cmpeq_ps(p_alpha, p_alpha);
+		default: return _mm_cmpeq_ps(p_alpha, p_alpha);
+		}
+	}
+
+	inline __m128 BarycentricInterpolateSSE(const __m128& p_weightW, const __m128& p_weightU, const __m128& p_weightV, const __m128& p_value0, const __m128& p_value1, const __m128& p_value2)
+	{
+		return _mm_add_ps(_mm_add_ps(_mm_mul_ps(p_weightW, p_value0), _mm_mul_ps(p_weightU, p_value1)), _mm_mul_ps(p_weightV, p_value2));
+	}
+
+	inline __m128 InRangeMaskSSE(const __m128& p_value, const __m128& p_minimum, const __m128& p_maximum)
+	{
+		return _mm_and_ps(_mm_cmpge_ps(p_value, p_minimum), _mm_cmple_ps(p_value, p_maximum));
+	}
+
+	inline __m128 NotDiscardedMaskSSE(const __m128& p_outputAlpha)
+	{
+		return _mm_cmpge_ps(p_outputAlpha, _mm_setzero_ps());
+	}
+
+	inline __m128 SaturateSSE(const __m128& p_value)
+	{
+		return _mm_min_ps(_mm_max_ps(p_value, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+	}
+
+	inline __m128 SelectSSE(const __m128& p_mask, const __m128& p_newValue, const __m128& p_oldValue)
+	{
+#ifdef OBSIDIAN_USE_SSE41
+		return _mm_blendv_ps(p_oldValue, p_newValue, p_mask);
+#else
+		return _mm_or_ps(_mm_and_ps(p_mask, p_newValue), _mm_andnot_ps(p_mask, p_oldValue));
+#endif
+	}
+
+	inline void UnpackColorSSE(const __m128i& p_packedColor, __m128& p_outRed, __m128& p_outGreen, __m128& p_outBlue, __m128& p_outAlpha)
+	{
+		const __m128 inverse255 = _mm_set1_ps(1.0f / 255.0f);
+		const __m128i byteMask = _mm_set1_epi32(0xFF);
+
+		p_outRed = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(p_packedColor, 24), byteMask)), inverse255);
+		p_outGreen = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(p_packedColor, 16), byteMask)), inverse255);
+		p_outBlue = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(p_packedColor, 8), byteMask)), inverse255);
+		p_outAlpha = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(p_packedColor, byteMask)), inverse255);
+	}
+
+	inline __m128i PackColorSSE(const __m128& p_red, const __m128& p_green, const __m128& p_blue, const __m128& p_alpha)
+	{
+		const __m128 scale255 = _mm_set1_ps(255.0f);
+
+		__m128i packedColor = _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(p_red, scale255)), 24);
+		packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(p_green, scale255)), 16));
+		packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(p_blue, scale255)), 8));
+		packedColor = _mm_or_si128(packedColor, _mm_cvtps_epi32(_mm_mul_ps(p_alpha, scale255)));
+
+		return packedColor;
+	}
+
+	inline void BlendSourceAlphaSSE(__m128& p_red, __m128& p_green, __m128& p_blue, __m128& p_alpha, const RGBA8* p_destination)
+	{
+		const __m128i destinationPacked = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_destination));
+
+		__m128 destinationRed;
+		__m128 destinationGreen;
+		__m128 destinationBlue;
+		__m128 destinationAlpha;
+
+		UnpackColorSSE(destinationPacked, destinationRed, destinationGreen, destinationBlue, destinationAlpha);
+
+		const __m128 ones = _mm_set1_ps(1.0f);
+		const __m128 oneMinusSourceAlpha = _mm_sub_ps(ones, p_alpha);
+
+		p_red = _mm_min_ps(ones, _mm_add_ps(_mm_mul_ps(p_red, p_alpha), _mm_mul_ps(destinationRed, oneMinusSourceAlpha)));
+		p_green = _mm_min_ps(ones, _mm_add_ps(_mm_mul_ps(p_green, p_alpha), _mm_mul_ps(destinationGreen, oneMinusSourceAlpha)));
+		p_blue = _mm_min_ps(ones, _mm_add_ps(_mm_mul_ps(p_blue, p_alpha), _mm_mul_ps(destinationBlue, oneMinusSourceAlpha)));
+		p_alpha = _mm_min_ps(ones, _mm_add_ps(_mm_mul_ps(p_alpha, p_alpha), _mm_mul_ps(destinationAlpha, oneMinusSourceAlpha)));
+	}
+
+	inline void StoreColorMaskedSSE(RGBA8* p_destination, const __m128i& p_packedColor, const __m128& p_insideMask, int p_insideBits)
+	{
+		if (p_insideBits == 0xF)
+		{
+			_mm_storeu_si128(reinterpret_cast<__m128i*>(p_destination), p_packedColor);
+
 			return;
 		}
 
-		const uint32_t width = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t height = currentRenderContext.CurrentColorBuffer->Height;
+		const __m128 oldColors = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_destination)));
+		const __m128 blended = SelectSSE(p_insideMask, _mm_castsi128_ps(p_packedColor), oldColors);
 
-		const float invW0 = 1.0f / p_vertex0.w;
-		float invW1 = 1.0f / p_vertex1.w;
-		float invW2 = 1.0f / p_vertex2.w;
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(p_destination), _mm_castps_si128(blended));
+	}
 
-		const glm::vec3 ndc0 = glm::vec3(p_vertex0) * invW0;
-		glm::vec3 ndc1 = glm::vec3(p_vertex1) * invW1;
-		glm::vec3 ndc2 = glm::vec3(p_vertex2) * invW2;
+	inline void StoreDepthMaskedSSE(Depth* p_destination, const __m128& p_depth, const __m128& p_insideMask, int p_insideBits)
+	{
+		if (p_insideBits == 0xF)
+		{
+			_mm_storeu_ps(p_destination, p_depth);
+
+			return;
+		}
+
+		const __m128 oldDepth = _mm_loadu_ps(p_destination);
+		const __m128 newDepth = SelectSSE(p_insideMask, p_depth, oldDepth);
+
+		_mm_storeu_ps(p_destination, newDepth);
+	}
+#endif
+
+	bool SetupTriangle(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const ObsidianGL::Rasterization::RasterizationState& p_state, ObsidianGL::Rasterization::TriangleSetup& p_outTriangleSetup, bool& p_outSwapWinding)
+	{
+		if (p_clipPosition0.w <= 0.0f || p_clipPosition1.w <= 0.0f || p_clipPosition2.w <= 0.0f)
+		{
+			return false;
+		}
+
+		const float invW0 = 1.0f / p_clipPosition0.w;
+		float invW1 = 1.0f / p_clipPosition1.w;
+		float invW2 = 1.0f / p_clipPosition2.w;
+
+		const glm::vec3 ndc0 = glm::vec3(p_clipPosition0) * invW0;
+		glm::vec3 ndc1 = glm::vec3(p_clipPosition1) * invW1;
+		glm::vec3 ndc2 = glm::vec3(p_clipPosition2) * invW2;
 
 		const glm::vec2 screen0(NdcToScreenX(ndc0.x), NdcToScreenY(ndc0.y));
 		glm::vec2 screen1(NdcToScreenX(ndc1.x), NdcToScreenY(ndc1.y));
@@ -534,16 +673,16 @@ namespace
 
 		if (std::abs(area) < 0.5f)
 		{
-			return;
+			return false;
 		}
 
-		if (IsCullFaceActive())
+		if (p_state.CullEnabled)
 		{
-			const bool isFrontFacing = (GetFrontFace() == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
+			const bool isFrontFacing = (p_state.FrontFace == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
 
-			if ((GetCullFace() == OGL_BACK && !isFrontFacing) || (GetCullFace() == OGL_FRONT && isFrontFacing))
+			if ((p_state.CullFace == OGL_BACK && !isFrontFacing) || (p_state.CullFace == OGL_FRONT && isFrontFacing))
 			{
-				return;
+				return false;
 			}
 		}
 
@@ -556,80 +695,75 @@ namespace
 			std::swap(invW1, invW2);
 		}
 
-		const auto& color1 = swapWinding ? p_color2 : p_color1;
-		const auto& color2 = swapWinding ? p_color1 : p_color2;
-		const auto& textureCoordinate1 = swapWinding ? p_textureCoordinate2 : p_textureCoordinate1;
-		const auto& textureCoordinate2 = swapWinding ? p_textureCoordinate1 : p_textureCoordinate2;
+		p_outTriangleSetup.Triangle = ObsidianGL::Geometry::Triangle(screen0, screen1, screen2);
 
-		ObsidianGL::Geometry::Triangle triangle(screen0, screen1, screen2);
+		if (p_outTriangleSetup.Triangle.InvFixedDoubledArea == 0.0f)
+		{
+			return false;
+		}
 
-		if (triangle.InvFixedDoubledArea == 0.0f)
+		p_outTriangleSetup.InvW0 = invW0;
+		p_outTriangleSetup.InvW1 = invW1;
+		p_outTriangleSetup.InvW2 = invW2;
+		p_outTriangleSetup.Depth0 = ndc0.z * 0.5f + 0.5f;
+		p_outTriangleSetup.Depth1 = ndc1.z * 0.5f + 0.5f;
+		p_outTriangleSetup.Depth2 = ndc2.z * 0.5f + 0.5f;
+
+		p_outSwapWinding = swapWinding;
+
+		return true;
+	}
+
+	void RasterizeTriangle3D_Scalar(const ObsidianGL::Rasterization::TriangleSetup& p_triangleSetup, const float* p_varying0OverW, const float* p_varying1OverW, const float* p_varying2OverW, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
+	{
+		if (!currentRenderContext.CurrentColorBuffer)
 		{
 			return;
 		}
 
-		const int32_t minX = std::max(triangle.BoundingBox.MinX, OBSIDIAN_TILE_CLIP_MIN_X);
-		const int32_t minY = std::max(triangle.BoundingBox.MinY, OBSIDIAN_TILE_CLIP_MIN_Y);
-		const int32_t maxX = std::min(triangle.BoundingBox.MaxX, OBSIDIAN_TILE_CLIP_MAX_X);
-		const int32_t maxY = std::min(triangle.BoundingBox.MaxY, OBSIDIAN_TILE_CLIP_MAX_Y);
+		const ObsidianGL::Shading::Shader* shader = p_state.Shader;
+
+		if (!shader || !shader->FragmentScalar)
+		{
+			return;
+		}
+
+		const int32_t minX = std::max(p_triangleSetup.Triangle.BoundingBox.MinX, p_clipBounds.MinX);
+		const int32_t minY = std::max(p_triangleSetup.Triangle.BoundingBox.MinY, p_clipBounds.MinY);
+		const int32_t maxX = std::min(p_triangleSetup.Triangle.BoundingBox.MaxX, p_clipBounds.MaxX);
+		const int32_t maxY = std::min(p_triangleSetup.Triangle.BoundingBox.MaxY, p_clipBounds.MaxY);
 
 		if (maxX < minX || maxY < minY)
 		{
 			return;
 		}
 
-		const float depth0 = ndc0.z * 0.5f + 0.5f;
-		const float depth1 = ndc1.z * 0.5f + 0.5f;
-		const float depth2 = ndc2.z * 0.5f + 0.5f;
+		const float invW0 = p_triangleSetup.InvW0;
+		const float invW1 = p_triangleSetup.InvW1;
+		const float invW2 = p_triangleSetup.InvW2;
+		const float depth0 = p_triangleSetup.Depth0;
+		const float depth1 = p_triangleSetup.Depth1;
+		const float depth2 = p_triangleSetup.Depth2;
 
-		const glm::vec4 color0OverW = p_color0 * invW0;
-		const glm::vec4 color1OverW = color1 * invW1;
-		const glm::vec4 color2OverW = color2 * invW2;
+		const bool depthTest = p_state.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		const bool depthWrite = p_state.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		const uint16_t depthFunc = p_state.DepthFunc;
+		const bool blendActive = p_state.BlendEnabled;
+		const uint16_t blendSource = p_state.BlendSource;
+		const uint16_t blendDestination = p_state.BlendDestination;
+		const ColorMask colorMask{ .R = p_state.ColorMaskR, .G = p_state.ColorMaskG, .B = p_state.ColorMaskB, .A = p_state.ColorMaskA };
+		const bool alphaTestActive = p_state.AlphaTestEnabled;
+		const uint16_t alphaFunc = p_state.AlphaFunc;
+		const float alphaReference = p_state.AlphaRef;
+		const bool needsPerPixelWrite = blendActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
 
-		const glm::vec2 texCoord0OverW = p_textureCoordinate0 * invW0;
-		const glm::vec2 texCoord1OverW = textureCoordinate1 * invW1;
-		const glm::vec2 texCoord2OverW = textureCoordinate2 * invW2;
+		const void* uniforms = p_state.Uniforms;
+		const void* ubo = p_state.UBO;
+		const void* ssbo = p_state.SSBO;
+		const uint32_t ssboCount = p_state.SSBOCount;
+		const uint32_t varyingCount = shader->VaryingFloatCount;
 
-		const bool depthTest = IsDepthTestActive();
-		const bool depthWrite = IsDepthWriteActive();
-
-		const ObsidianGL::Graphics::Texture* texture = GetActiveTexture();
-
-		const bool blendActive = IsBlendActive();
-		const uint16_t blendSource = GetBlendSourceFactor();
-		const uint16_t blendDestination = GetBlendDestinationFactor();
-		const ColorMask colorMask = GetColorMask();
-		const bool alphaTestActive = IsAlphaTestActive();
-		const bool needsPerPixelWrite = blendActive || alphaTestActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
-
-		ObsidianGL::Programs::Program* program = GetActiveProgram();
-		const ObsidianGL::UniformBlock* uniforms = program ? GetActiveUniforms() : nullptr;
-		ObsidianGL::Programs::VaryingStorage* varyings = program ? &GetActiveVaryings() : nullptr;
-		const uint8_t varyingCount = program ? program->GetVaryingCount() : 0;
-
-		glm::vec4 varying0OverW[OGL_MAX_VARYING_SLOTS], varying1OverW[OGL_MAX_VARYING_SLOTS], varying2OverW[OGL_MAX_VARYING_SLOTS];
-
-		if (program && varyings)
-		{
-			const uint8_t idx1 = swapWinding ? 2 : 1;
-			const uint8_t idx2 = swapWinding ? 1 : 2;
-
-			for (uint8_t s = 0; s < varyingCount; ++s)
-			{
-				varying0OverW[s] = varyings->VertexData[0][s] * invW0;
-				varying1OverW[s] = varyings->VertexData[idx1][s] * invW1;
-				varying2OverW[s] = varyings->VertexData[idx2][s] * invW2;
-			}
-		}
-
-		ObsidianGL::Programs::ShaderContext fragmentContext;
-
-		if (program && varyings)
-		{
-			fragmentContext.Varyings = varyings;
-			fragmentContext.Textures = GetActiveResolvedTextures();
-			fragmentContext.TextureCount = GetActiveResolvedTextureCount();
-		}
+		float interpolated[OGL_MAX_VARYING_FLOATS];
 
 		for (int32_t y = minY; y <= maxY; ++y)
 		{
@@ -642,14 +776,14 @@ namespace
 				float u;
 				float v;
 
-				if (!triangle.ComputeBarycentricCoordinates(x, y, w, u, v))
+				// TODO: this recomputes the edge functions from scratch for every pixel, the SIMD paths step them incrementally, this scalar one should too
+				if (!p_triangleSetup.Triangle.ComputeBarycentricCoordinates(x, y, w, u, v))
 				{
 					continue;
 				}
 
 				const float oneOverW = w * invW0 + u * invW1 + v * invW2;
 				const float correctedW = 1.0f / oneOverW;
-
 				const float depth = w * depth0 + u * depth1 + v * depth2;
 
 				if (depth < 0.0f || depth > 1.0f)
@@ -657,58 +791,28 @@ namespace
 					continue;
 				}
 
-				if (depthTest && depthRow)
+				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x], depthFunc))
 				{
-					if (!DepthPassesScalar(depth, depthRow[x]))
-					{
-						continue;
-					}
+					continue;
 				}
 
-				glm::vec4 color;
-
-				if (program && varyings && uniforms)
+				for (uint32_t k = 0; k < varyingCount; ++k)
 				{
-					for (uint8_t s = 0; s < varyingCount; ++s)
-					{
-						varyings->Interpolated[s] = (w * varying0OverW[s] + u * varying1OverW[s] + v * varying2OverW[s]) * correctedW;
-					}
-
-					color = program->FragmentShader(*uniforms, fragmentContext);
-
-					if (color.a < 0.0f)
-					{
-						continue;
-					}
-				}
-				else
-				{
-					const glm::vec4 colorInterpolated = w * color0OverW + u * color1OverW + v * color2OverW;
-
-					color = colorInterpolated * correctedW;
-
-					if (texture)
-					{
-						const glm::vec2 textureInterpolated = w * texCoord0OverW + u * texCoord1OverW + v * texCoord2OverW;
-						const glm::vec2 textureCoordinate = textureInterpolated * correctedW;
-
-						uint32_t texel = texture->Sample(textureCoordinate.x, textureCoordinate.y);
-
-						float r;
-						float g;
-						float b;
-						float a;
-
-						ObsidianGL::Graphics::UnpackColorToFloat(texel, r, g, b, a);
-
-						color.r *= r;
-						color.g *= g;
-						color.b *= b;
-						color.a *= a;
-					}
+					interpolated[k] = (w * p_varying0OverW[k] + u * p_varying1OverW[k] + v * p_varying2OverW[k]) * correctedW;
 				}
 
-				if (!AlphaTestPasses(color.a))
+				float rgba[4];
+
+				shader->FragmentScalar(interpolated, uniforms, ubo, ssbo, ssboCount, rgba);
+
+				if (rgba[3] < 0.0f)
+				{
+					continue;
+				}
+
+				glm::vec4 color(rgba[0], rgba[1], rgba[2], rgba[3]);
+
+				if (alphaTestActive && !AlphaTestPasses(color.a, alphaFunc, alphaReference))
 				{
 					continue;
 				}
@@ -731,108 +835,73 @@ namespace
 	}
 
 #ifdef OBSIDIAN_USE_AVX2
-	void RasterizeTriangle3D_AVX2(const glm::vec4& p_vertex0, const glm::vec4& p_vertex1, const glm::vec4& p_vertex2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void RasterizeTriangle3D_AVX2(const ObsidianGL::Rasterization::TriangleSetup& p_triangleSetup, const float* p_varying0OverW, const float* p_varying1OverW, const float* p_varying2OverW, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
 		if (!currentRenderContext.CurrentColorBuffer)
 		{
 			return;
 		}
 
-		const uint32_t width = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t height = currentRenderContext.CurrentColorBuffer->Height;
+		const ObsidianGL::Shading::Shader* shader = p_state.Shader;
+		const ObsidianGL::Geometry::Triangle& triangle = p_triangleSetup.Triangle;
 
-		const float invW0 = 1.0f / p_vertex0.w;
-		float invW1 = 1.0f / p_vertex1.w;
-		float invW2 = 1.0f / p_vertex2.w;
-
-		const glm::vec3 ndc0 = glm::vec3(p_vertex0) * invW0;
-		glm::vec3 ndc1 = glm::vec3(p_vertex1) * invW1;
-		glm::vec3 ndc2 = glm::vec3(p_vertex2) * invW2;
-
-		const glm::vec2 screen0(NdcToScreenX(ndc0.x), NdcToScreenY(ndc0.y));
-		glm::vec2 screen1(NdcToScreenX(ndc1.x), NdcToScreenY(ndc1.y));
-		glm::vec2 screen2(NdcToScreenX(ndc2.x), NdcToScreenY(ndc2.y));
-
-		const float area = (screen1.x - screen0.x) * (screen2.y - screen0.y) - (screen1.y - screen0.y) * (screen2.x - screen0.x);
-
-		if (std::abs(area) < 0.5f)
-		{
-			return;
-		}
-
-		if (IsCullFaceActive())
-		{
-			const bool isFrontFacing = (GetFrontFace() == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
-
-			if ((GetCullFace() == OGL_BACK && !isFrontFacing) || (GetCullFace() == OGL_FRONT && isFrontFacing))
-			{
-				return;
-			}
-		}
-
-		const bool swapWinding = (area < 0.0f);
-
-		if (swapWinding)
-		{
-			std::swap(screen1, screen2);
-			std::swap(ndc1, ndc2);
-			std::swap(invW1, invW2);
-		}
-
-		const auto& color1 = swapWinding ? p_color2 : p_color1;
-		const auto& color2 = swapWinding ? p_color1 : p_color2;
-
-		const auto& textureCoordinate1 = swapWinding ? p_textureCoordinate2 : p_textureCoordinate1;
-		const auto& textureCoordinate2 = swapWinding ? p_textureCoordinate1 : p_textureCoordinate2;
-
-		ObsidianGL::Geometry::Triangle triangle(screen0, screen1, screen2);
-
-		if (triangle.InvFixedDoubledArea == 0.0f)
-		{
-			return;
-		}
-
-		const int32_t minX = std::max(triangle.BoundingBox.MinX, OBSIDIAN_TILE_CLIP_MIN_X);
-		const int32_t minY = std::max(triangle.BoundingBox.MinY, OBSIDIAN_TILE_CLIP_MIN_Y);
-		const int32_t maxX = std::min(triangle.BoundingBox.MaxX, OBSIDIAN_TILE_CLIP_MAX_X);
-		const int32_t maxY = std::min(triangle.BoundingBox.MaxY, OBSIDIAN_TILE_CLIP_MAX_Y);
+		const int32_t minX = std::max(triangle.BoundingBox.MinX, p_clipBounds.MinX);
+		const int32_t minY = std::max(triangle.BoundingBox.MinY, p_clipBounds.MinY);
+		const int32_t maxX = std::min(triangle.BoundingBox.MaxX, p_clipBounds.MaxX);
+		const int32_t maxY = std::min(triangle.BoundingBox.MaxY, p_clipBounds.MaxY);
 
 		if (maxX < minX || maxY < minY)
 		{
 			return;
 		}
 
-		const float depth0 = ndc0.z * 0.5f + 0.5f;
-		const float depth1 = ndc1.z * 0.5f + 0.5f;
-		const float depth2 = ndc2.z * 0.5f + 0.5f;
+		const float invW0 = p_triangleSetup.InvW0;
+		const float invW1 = p_triangleSetup.InvW1;
+		const float invW2 = p_triangleSetup.InvW2;
+		const float depth0 = p_triangleSetup.Depth0;
+		const float depth1 = p_triangleSetup.Depth1;
+		const float depth2 = p_triangleSetup.Depth2;
 
-		const glm::vec4 color0OverW = p_color0 * invW0;
-		const glm::vec4 color1OverW = color1 * invW1;
-		const glm::vec4 color2OverW = color2 * invW2;
+		const float* varying0OverW = p_varying0OverW;
+		const float* varying1OverW = p_varying1OverW;
+		const float* varying2OverW = p_varying2OverW;
 
-		const glm::vec2 texCoord0OverW = p_textureCoordinate0 * invW0;
-		const glm::vec2 texCoord1OverW = textureCoordinate1 * invW1;
-		const glm::vec2 texCoord2OverW = textureCoordinate2 * invW2;
+		const bool depthTest = p_state.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		const bool depthWrite = p_state.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		const uint16_t depthFunc = p_state.DepthFunc;
+		const bool blendActive = p_state.BlendEnabled;
+		const uint16_t blendSource = p_state.BlendSource;
+		const uint16_t blendDestination = p_state.BlendDestination;
+		const ColorMask colorMask{ .R = p_state.ColorMaskR, .G = p_state.ColorMaskG, .B = p_state.ColorMaskB, .A = p_state.ColorMaskA };
+		const bool colorMaskAllOn = colorMask.R && colorMask.G && colorMask.B && colorMask.A;
+		const bool alphaTestActive = p_state.AlphaTestEnabled;
+		const uint16_t alphaFunc = p_state.AlphaFunc;
+		const float alphaReference = p_state.AlphaRef;
+		const bool simdBlend = blendActive && blendSource == OGL_SRC_ALPHA && blendDestination == OGL_ONE_MINUS_SRC_ALPHA;
+		const bool needsPerPixelWrite = (blendActive && !simdBlend) || !colorMaskAllOn;
 
-		const bool depthTest = IsDepthTestActive();
-		const bool depthWrite = IsDepthWriteActive();
-
-		const ObsidianGL::Graphics::Texture* texture = GetActiveTexture();
-
-		const bool blendActive = IsBlendActive();
-		const uint16_t blendSource = GetBlendSourceFactor();
-		const uint16_t blendDestination = GetBlendDestinationFactor();
-		const ColorMask colorMask = GetColorMask();
-		const bool alphaTestActive = IsAlphaTestActive();
-		const bool needsPerPixelWrite = blendActive || alphaTestActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
+		const void* uniforms = p_state.Uniforms;
+		const void* ubo = p_state.UBO;
+		const void* ssbo = p_state.SSBO;
+		const uint32_t ssboCount = p_state.SSBOCount;
+		const uint32_t varyingCount = shader->VaryingFloatCount;
 
 		const __m256 inverseW0 = _mm256_set1_ps(invW0);
 		const __m256 inverseW1 = _mm256_set1_ps(invW1);
 		const __m256 inverseW2 = _mm256_set1_ps(invW2);
+		const __m256 depthVertex0 = _mm256_set1_ps(depth0);
+		const __m256 depthVertex1 = _mm256_set1_ps(depth1);
+		const __m256 depthVertex2 = _mm256_set1_ps(depth2);
 		const __m256 zeros = _mm256_setzero_ps();
 		const __m256 ones = _mm256_set1_ps(1.0f);
+		const __m256 alphaReferenceVector = _mm256_set1_ps(alphaReference);
 
 		const auto baryConst = triangle.PrepareSIMDBarycentricSetup8();
+
+		alignas(32) ObsidianGL::Shading::Float8 interpolatedSimd[OGL_MAX_VARYING_FLOATS];
+		alignas(32) ObsidianGL::Shading::Float8 outRGBA[4];
+
+		float interpolatedScalar[OGL_MAX_VARYING_FLOATS];
 
 		for (int32_t y = minY; y <= maxY; ++y)
 		{
@@ -857,25 +926,14 @@ namespace
 					continue;
 				}
 
-				__m256 oneOverW = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(weightW, inverseW0), _mm256_mul_ps(weightU, inverseW1)), _mm256_mul_ps(weightV, inverseW2));
-				__m256 perspectiveW = _mm256_div_ps(ones, oneOverW);
+				__m256 interpolatedDepth = BarycentricInterpolateAVX2(weightW, weightU, weightV, depthVertex0, depthVertex1, depthVertex2);
 
-				__m256 interpolatedDepth = _mm256_add_ps(_mm256_add_ps(
-					_mm256_mul_ps(weightW, _mm256_set1_ps(depth0)),
-					_mm256_mul_ps(weightU, _mm256_set1_ps(depth1))),
-					_mm256_mul_ps(weightV, _mm256_set1_ps(depth2)));
-
-				__m256 depthValidMask = _mm256_and_ps(_mm256_cmp_ps(interpolatedDepth, zeros, _CMP_GE_OQ), _mm256_cmp_ps(interpolatedDepth, ones, _CMP_LE_OQ));
-
-				insideMask = _mm256_and_ps(insideMask, depthValidMask);
+				insideMask = _mm256_and_ps(insideMask, InRangeMaskAVX2(interpolatedDepth, zeros, ones));
 
 				if (depthTest && depthRow)
 				{
 					__m256 bufferedDepth = _mm256_loadu_ps(&depthRow[x]);
-
-					__m256 depthPassMask = DepthPassesAVX2(interpolatedDepth, bufferedDepth);
-
-					insideMask = _mm256_and_ps(insideMask, depthPassMask);
+					insideMask = _mm256_and_ps(insideMask, DepthPassesAVX2(interpolatedDepth, bufferedDepth, depthFunc));
 				}
 
 				insideBits = _mm256_movemask_ps(insideMask);
@@ -885,72 +943,49 @@ namespace
 					continue;
 				}
 
-				__m256i sampledTexels = _mm256_setzero_si256();
+				__m256 oneOverW = BarycentricInterpolateAVX2(weightW, weightU, weightV, inverseW0, inverseW1, inverseW2);
+				__m256 perspectiveW = _mm256_div_ps(ones, oneOverW);
 
-				if (texture)
+				for (uint32_t k = 0; k < varyingCount; ++k)
 				{
-					__m256 interpolatedU = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(texCoord0OverW.x)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(texCoord1OverW.x))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(texCoord2OverW.x))), perspectiveW);
+					__m256 accumulated = BarycentricInterpolateAVX2(weightW, weightU, weightV, _mm256_set1_ps(varying0OverW[k]), _mm256_set1_ps(varying1OverW[k]), _mm256_set1_ps(varying2OverW[k]));
 
-					__m256 interpolatedV = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(texCoord0OverW.y)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(texCoord1OverW.y))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(texCoord2OverW.y))), perspectiveW);
+					interpolatedSimd[k].Value = _mm256_mul_ps(accumulated, perspectiveW);
+				}
 
-					alignas(32) float textureU[8];
-					alignas(32) float textureV[8];
+				shader->FragmentSimd(interpolatedSimd, uniforms, ubo, ssbo, ssboCount, outRGBA);
 
-					_mm256_store_ps(textureU, interpolatedU);
-					_mm256_store_ps(textureV, interpolatedV);
+				insideMask = _mm256_and_ps(insideMask, NotDiscardedMaskAVX2(outRGBA[3].Value));
+				insideBits = _mm256_movemask_ps(insideMask);
 
-					alignas(32) uint32_t texels[8];
+				if (insideBits == 0)
+				{
+					continue;
+				}
 
-					texture->SampleNearest8_AVX2(textureU, textureV, texels);
-					sampledTexels = _mm256_load_si256(reinterpret_cast<const __m256i*>(texels));
+				__m256 red = SaturateAVX2(outRGBA[0].Value);
+				__m256 green = SaturateAVX2(outRGBA[1].Value);
+				__m256 blue = SaturateAVX2(outRGBA[2].Value);
+				__m256 alpha = SaturateAVX2(outRGBA[3].Value);
+
+				if (alphaTestActive)
+				{
+					insideMask = _mm256_and_ps(insideMask, AlphaTestAVX2(alpha, alphaReferenceVector, alphaFunc));
+					insideBits = _mm256_movemask_ps(insideMask);
+
+					if (insideBits == 0)
+					{
+						continue;
+					}
 				}
 
 				if (needsPerPixelWrite)
 				{
-					__m256 red = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.r)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.r))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.r))), perspectiveW);
-
-					if (texture)
-						red = _mm256_mul_ps(red, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 24), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					__m256 green = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.g)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.g))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.g))), perspectiveW);
-
-					if (texture)
-						green = _mm256_mul_ps(green, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 16), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					__m256 blue = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.b)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.b))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.b))), perspectiveW);
-
-					if (texture)
-						blue = _mm256_mul_ps(blue, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 8), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					__m256 alpha = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.a)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.a))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.a))), perspectiveW);
-
-					if (texture)
-						alpha = _mm256_mul_ps(alpha, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(sampledTexels, _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					red = _mm256_min_ps(_mm256_max_ps(red, zeros), ones);
-					green = _mm256_min_ps(_mm256_max_ps(green, zeros), ones);
-					blue = _mm256_min_ps(_mm256_max_ps(blue, zeros), ones);
-					alpha = _mm256_min_ps(_mm256_max_ps(alpha, zeros), ones);
-
-					alignas(32) float sourceR[8], sourceG[8], sourceB[8], sourceA[8], depths[8];
+					alignas(32) float sourceR[8];
+					alignas(32) float sourceG[8];
+					alignas(32) float sourceB[8];
+					alignas(32) float sourceA[8];
+					alignas(32) float depths[8];
 
 					_mm256_store_ps(sourceR, red);
 					_mm256_store_ps(sourceG, green);
@@ -964,11 +999,6 @@ namespace
 						{
 							glm::vec4 source(sourceR[i], sourceG[i], sourceB[i], sourceA[i]);
 
-							if (!AlphaTestPasses(source.a))
-							{
-								continue;
-							}
-
 							colorRow[x + i] = BlendAndMaskScalar(source, colorRow[x + i], blendActive, blendSource, blendDestination, colorMask);
 
 							if (depthWrite && depthRow)
@@ -980,74 +1010,18 @@ namespace
 				}
 				else
 				{
-					__m256 channel = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.r)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.r))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.r))), perspectiveW);
-
-					if (texture)
-						channel = _mm256_mul_ps(channel, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 24), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					__m256i packedColor = _mm256_slli_epi32(_mm256_cvtps_epi32(
-						_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(channel, zeros), ones), _mm256_set1_ps(255.0f))), 24);
-
-					channel = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.g)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.g))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.g))), perspectiveW);
-
-					if (texture)
-						channel = _mm256_mul_ps(channel, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 16), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(
-						_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(channel, zeros), ones), _mm256_set1_ps(255.0f))), 16));
-
-					channel = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.b)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.b))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.b))), perspectiveW);
-
-					if (texture)
-						channel = _mm256_mul_ps(channel, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(sampledTexels, 8), _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(
-						_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(channel, zeros), ones), _mm256_set1_ps(255.0f))), 8));
-
-					channel = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(
-						_mm256_mul_ps(weightW, _mm256_set1_ps(color0OverW.a)),
-						_mm256_mul_ps(weightU, _mm256_set1_ps(color1OverW.a))),
-						_mm256_mul_ps(weightV, _mm256_set1_ps(color2OverW.a))), perspectiveW);
-
-					if (texture)
-						channel = _mm256_mul_ps(channel, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(sampledTexels, _mm256_set1_epi32(0xFF))), _mm256_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm256_or_si256(packedColor, _mm256_cvtps_epi32(
-						_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(channel, zeros), ones), _mm256_set1_ps(255.0f))));
-
-					if (insideBits == 0xFF)
+					if (simdBlend)
 					{
-						_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), packedColor);
-
-						if (depthWrite && depthRow)
-						{
-							_mm256_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
+						BlendSourceAlphaAVX2(red, green, blue, alpha, &colorRow[x]);
 					}
-					else
+
+					const __m256i packedColor = PackColorAVX2(red, green, blue, alpha);
+
+					StoreColorMaskedAVX2(&colorRow[x], packedColor, insideMask, insideBits);
+
+					if (depthWrite && depthRow)
 					{
-						__m256 oldColors = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&colorRow[x])));
-						__m256 newColors = _mm256_castsi256_ps(packedColor);
-						__m256 blended = _mm256_blendv_ps(oldColors, newColors, insideMask);
-
-						_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), _mm256_castps_si256(blended));
-
-						if (depthWrite && depthRow)
-						{
-							__m256 oldDepth = _mm256_loadu_ps(&depthRow[x]);
-							__m256 newDepth = _mm256_blendv_ps(oldDepth, interpolatedDepth, insideMask);
-
-							_mm256_storeu_ps(&depthRow[x], newDepth);
-						}
+						StoreDepthMaskedAVX2(&depthRow[x], interpolatedDepth, insideMask, insideBits);
 					}
 				}
 			}
@@ -1072,40 +1046,33 @@ namespace
 					continue;
 				}
 
-				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x]))
+				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x], depthFunc))
 				{
 					continue;
 				}
 
-				const glm::vec4 colorInterpolated = w * color0OverW + u * color1OverW + v * color2OverW;
-				glm::vec4 color = colorInterpolated * correctedW;
-
-				if (texture)
+				for (uint32_t k = 0; k < varyingCount; ++k)
 				{
-					const glm::vec2 textureInterpolated = w * texCoord0OverW + u * texCoord1OverW + v * texCoord2OverW;
-					const glm::vec2 textureCoordinate = textureInterpolated * correctedW;
-
-					uint32_t texel = texture->Sample(textureCoordinate.x, textureCoordinate.y);
-
-					float r;
-					float g;
-					float b;
-					float a;
-
-					ObsidianGL::Graphics::UnpackColorToFloat(texel, r, g, b, a);
-
-					color.r *= r;
-					color.g *= g;
-					color.b *= b;
-					color.a *= a;
+					interpolatedScalar[k] = (w * varying0OverW[k] + u * varying1OverW[k] + v * varying2OverW[k]) * correctedW;
 				}
 
-				if (!AlphaTestPasses(color.a))
+				float rgba[4];
+
+				shader->FragmentScalar(interpolatedScalar, uniforms, ubo, ssbo, ssboCount, rgba);
+
+				if (rgba[3] < 0.0f)
 				{
 					continue;
 				}
 
-				if (needsPerPixelWrite)
+				glm::vec4 color(rgba[0], rgba[1], rgba[2], rgba[3]);
+
+				if (alphaTestActive && !AlphaTestPasses(color.a, alphaFunc, alphaReference))
+				{
+					continue;
+				}
+
+				if (blendActive || !colorMaskAllOn)
 				{
 					colorRow[x] = BlendAndMaskScalar(color, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
 				}
@@ -1124,108 +1091,73 @@ namespace
 #endif
 
 #if defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
-	void RasterizeTriangle3D_SSE(const glm::vec4& p_vertex0, const glm::vec4& p_vertex1, const glm::vec4& p_vertex2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void RasterizeTriangle3D_SSE(const ObsidianGL::Rasterization::TriangleSetup& p_triangleSetup, const float* p_varying0OverW, const float* p_varying1OverW, const float* p_varying2OverW, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
 		if (!currentRenderContext.CurrentColorBuffer)
 		{
 			return;
 		}
 
-		const uint32_t width = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t height = currentRenderContext.CurrentColorBuffer->Height;
+		const ObsidianGL::Shading::Shader* shader = p_state.Shader;
+		const ObsidianGL::Geometry::Triangle& triangle = p_triangleSetup.Triangle;
 
-		const float invW0 = 1.0f / p_vertex0.w;
-		float invW1 = 1.0f / p_vertex1.w;
-		float invW2 = 1.0f / p_vertex2.w;
-
-		const glm::vec3 ndc0 = glm::vec3(p_vertex0) * invW0;
-		glm::vec3 ndc1 = glm::vec3(p_vertex1) * invW1;
-		glm::vec3 ndc2 = glm::vec3(p_vertex2) * invW2;
-
-		const glm::vec2 screen0(NdcToScreenX(ndc0.x), NdcToScreenY(ndc0.y));
-
-		glm::vec2 screen1(NdcToScreenX(ndc1.x), NdcToScreenY(ndc1.y));
-		glm::vec2 screen2(NdcToScreenX(ndc2.x), NdcToScreenY(ndc2.y));
-
-		const float area = (screen1.x - screen0.x) * (screen2.y - screen0.y) - (screen1.y - screen0.y) * (screen2.x - screen0.x);
-
-		if (std::abs(area) < 0.5f)
-		{
-			return;
-		}
-
-		if (IsCullFaceActive())
-		{
-			const bool isFrontFacing = (GetFrontFace() == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
-
-			if ((GetCullFace() == OGL_BACK && !isFrontFacing) || (GetCullFace() == OGL_FRONT && isFrontFacing))
-			{
-				return;
-			}
-		}
-
-		const bool swapWinding = (area < 0.0f);
-
-		if (swapWinding)
-		{
-			std::swap(screen1, screen2);
-			std::swap(ndc1, ndc2);
-			std::swap(invW1, invW2);
-		}
-
-		const auto& color1 = swapWinding ? p_color2 : p_color1;
-		const auto& color2 = swapWinding ? p_color1 : p_color2;
-		const auto& textureCoordinate1 = swapWinding ? p_textureCoordinate2 : p_textureCoordinate1;
-		const auto& textureCoordinate2 = swapWinding ? p_textureCoordinate1 : p_textureCoordinate2;
-
-		ObsidianGL::Geometry::Triangle triangle(screen0, screen1, screen2);
-
-		if (triangle.FixedDoubledArea == 0.0f)
-		{
-			return;
-		}
-
-		const int32_t minX = std::max(triangle.BoundingBox.MinX, OBSIDIAN_TILE_CLIP_MIN_X);
-		const int32_t minY = std::max(triangle.BoundingBox.MinY, OBSIDIAN_TILE_CLIP_MIN_Y);
-		const int32_t maxX = std::min(triangle.BoundingBox.MaxX, OBSIDIAN_TILE_CLIP_MAX_X);
-		const int32_t maxY = std::min(triangle.BoundingBox.MaxY, OBSIDIAN_TILE_CLIP_MAX_Y);
+		const int32_t minX = std::max(triangle.BoundingBox.MinX, p_clipBounds.MinX);
+		const int32_t minY = std::max(triangle.BoundingBox.MinY, p_clipBounds.MinY);
+		const int32_t maxX = std::min(triangle.BoundingBox.MaxX, p_clipBounds.MaxX);
+		const int32_t maxY = std::min(triangle.BoundingBox.MaxY, p_clipBounds.MaxY);
 
 		if (maxX < minX || maxY < minY)
 		{
 			return;
 		}
 
-		const float depth0 = ndc0.z * 0.5f + 0.5f;
-		const float depth1 = ndc1.z * 0.5f + 0.5f;
-		const float depth2 = ndc2.z * 0.5f + 0.5f;
+		const float invW0 = p_triangleSetup.InvW0;
+		const float invW1 = p_triangleSetup.InvW1;
+		const float invW2 = p_triangleSetup.InvW2;
+		const float depth0 = p_triangleSetup.Depth0;
+		const float depth1 = p_triangleSetup.Depth1;
+		const float depth2 = p_triangleSetup.Depth2;
 
-		const glm::vec4 color0OverW = p_color0 * invW0;
-		const glm::vec4 color1OverW = color1 * invW1;
-		const glm::vec4 color2OverW = color2 * invW2;
+		const float* varying0OverW = p_varying0OverW;
+		const float* varying1OverW = p_varying1OverW;
+		const float* varying2OverW = p_varying2OverW;
 
-		const glm::vec2 texCoord0OverW = p_textureCoordinate0 * invW0;
-		const glm::vec2 texCoord1OverW = textureCoordinate1 * invW1;
-		const glm::vec2 texCoord2OverW = textureCoordinate2 * invW2;
+		const bool depthTest = p_state.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		const bool depthWrite = p_state.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		const uint16_t depthFunc = p_state.DepthFunc;
+		const bool blendActive = p_state.BlendEnabled;
+		const uint16_t blendSource = p_state.BlendSource;
+		const uint16_t blendDestination = p_state.BlendDestination;
+		const ColorMask colorMask{ .R = p_state.ColorMaskR, .G = p_state.ColorMaskG, .B = p_state.ColorMaskB, .A = p_state.ColorMaskA };
+		const bool colorMaskAllOn = colorMask.R && colorMask.G && colorMask.B && colorMask.A;
+		const bool alphaTestActive = p_state.AlphaTestEnabled;
+		const uint16_t alphaFunc = p_state.AlphaFunc;
+		const float alphaReference = p_state.AlphaRef;
+		const bool simdBlend = blendActive && blendSource == OGL_SRC_ALPHA && blendDestination == OGL_ONE_MINUS_SRC_ALPHA;
+		const bool needsPerPixelWrite = (blendActive && !simdBlend) || !colorMaskAllOn;
 
-		const bool depthTest = IsDepthTestActive();
-		const bool depthWrite = IsDepthWriteActive();
-
-		const ObsidianGL::Graphics::Texture* texture = GetActiveTexture();
-
-		const bool blendActive = IsBlendActive();
-		const uint16_t blendSource = GetBlendSourceFactor();
-		const uint16_t blendDestination = GetBlendDestinationFactor();
-		const ColorMask colorMask = GetColorMask();
-		const bool alphaTestActive = IsAlphaTestActive();
-		const bool needsPerPixelWrite = blendActive || alphaTestActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
+		const void* uniforms = p_state.Uniforms;
+		const void* ubo = p_state.UBO;
+		const void* ssbo = p_state.SSBO;
+		const uint32_t ssboCount = p_state.SSBOCount;
+		const uint32_t varyingCount = shader->VaryingFloatCount;
 
 		const __m128 inverseW0 = _mm_set1_ps(invW0);
 		const __m128 inverseW1 = _mm_set1_ps(invW1);
 		const __m128 inverseW2 = _mm_set1_ps(invW2);
+		const __m128 depthVertex0 = _mm_set1_ps(depth0);
+		const __m128 depthVertex1 = _mm_set1_ps(depth1);
+		const __m128 depthVertex2 = _mm_set1_ps(depth2);
 		const __m128 zeros = _mm_setzero_ps();
 		const __m128 ones = _mm_set1_ps(1.0f);
+		const __m128 alphaReferenceVector = _mm_set1_ps(alphaReference);
 
 		const auto baryConst = triangle.PrepareSIMDBarycentricSetup4();
+
+		alignas(16) ObsidianGL::Shading::Float4 interpolatedSimd[OGL_MAX_VARYING_FLOATS];
+		alignas(16) ObsidianGL::Shading::Float4 outRGBA[4];
+
+		float interpolatedScalar[OGL_MAX_VARYING_FLOATS];
 
 		for (int32_t y = minY; y <= maxY; ++y)
 		{
@@ -1250,24 +1182,14 @@ namespace
 					continue;
 				}
 
-				__m128 oneOverW = _mm_add_ps(_mm_add_ps(_mm_mul_ps(weightW, inverseW0), _mm_mul_ps(weightU, inverseW1)), _mm_mul_ps(weightV, inverseW2));
-				__m128 perspectiveW = _mm_div_ps(ones, oneOverW);
+				__m128 interpolatedDepth = BarycentricInterpolateSSE(weightW, weightU, weightV, depthVertex0, depthVertex1, depthVertex2);
 
-				__m128 interpolatedDepth = _mm_add_ps(_mm_add_ps(
-					_mm_mul_ps(weightW, _mm_set1_ps(depth0)),
-					_mm_mul_ps(weightU, _mm_set1_ps(depth1))),
-					_mm_mul_ps(weightV, _mm_set1_ps(depth2)));
-
-				__m128 depthValidMask = _mm_and_ps(_mm_cmpge_ps(interpolatedDepth, zeros), _mm_cmple_ps(interpolatedDepth, ones));
-
-				insideMask = _mm_and_ps(insideMask, depthValidMask);
+				insideMask = _mm_and_ps(insideMask, InRangeMaskSSE(interpolatedDepth, zeros, ones));
 
 				if (depthTest && depthRow)
 				{
 					__m128 bufferedDepth = _mm_loadu_ps(&depthRow[x]);
-					__m128 depthPassMask = DepthPassesSSE(interpolatedDepth, bufferedDepth);
-
-					insideMask = _mm_and_ps(insideMask, depthPassMask);
+					insideMask = _mm_and_ps(insideMask, DepthPassesSSE(interpolatedDepth, bufferedDepth, depthFunc));
 				}
 
 				insideBits = _mm_movemask_ps(insideMask);
@@ -1277,72 +1199,49 @@ namespace
 					continue;
 				}
 
-				__m128i sampledTexels = _mm_setzero_si128();
+				__m128 oneOverW = BarycentricInterpolateSSE(weightW, weightU, weightV, inverseW0, inverseW1, inverseW2);
+				__m128 perspectiveW = _mm_div_ps(ones, oneOverW);
 
-				if (texture)
+				for (uint32_t k = 0; k < varyingCount; ++k)
 				{
-					__m128 interpolatedU = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(texCoord0OverW.x)),
-						_mm_mul_ps(weightU, _mm_set1_ps(texCoord1OverW.x))),
-						_mm_mul_ps(weightV, _mm_set1_ps(texCoord2OverW.x))), perspectiveW);
+					__m128 accumulated = BarycentricInterpolateSSE(weightW, weightU, weightV, _mm_set1_ps(varying0OverW[k]), _mm_set1_ps(varying1OverW[k]), _mm_set1_ps(varying2OverW[k]));
 
-					__m128 interpolatedV = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(texCoord0OverW.y)),
-						_mm_mul_ps(weightU, _mm_set1_ps(texCoord1OverW.y))),
-						_mm_mul_ps(weightV, _mm_set1_ps(texCoord2OverW.y))), perspectiveW);
+					interpolatedSimd[k].Value = _mm_mul_ps(accumulated, perspectiveW);
+				}
 
-					alignas(16) float textureU[4];
-					alignas(16) float textureV[4];
+				shader->FragmentSimd(interpolatedSimd, uniforms, ubo, ssbo, ssboCount, outRGBA);
 
-					_mm_store_ps(textureU, interpolatedU);
-					_mm_store_ps(textureV, interpolatedV);
+				insideMask = _mm_and_ps(insideMask, NotDiscardedMaskSSE(outRGBA[3].Value));
+				insideBits = _mm_movemask_ps(insideMask);
 
-					alignas(16) uint32_t texels[4];
+				if (insideBits == 0)
+				{
+					continue;
+				}
 
-					texture->SampleNearest4_SSE(textureU, textureV, texels);
-					sampledTexels = _mm_load_si128(reinterpret_cast<const __m128i*>(texels));
+				__m128 red = SaturateSSE(outRGBA[0].Value);
+				__m128 green = SaturateSSE(outRGBA[1].Value);
+				__m128 blue = SaturateSSE(outRGBA[2].Value);
+				__m128 alpha = SaturateSSE(outRGBA[3].Value);
+
+				if (alphaTestActive)
+				{
+					insideMask = _mm_and_ps(insideMask, AlphaTestSSE(alpha, alphaReferenceVector, alphaFunc));
+					insideBits = _mm_movemask_ps(insideMask);
+
+					if (insideBits == 0)
+					{
+						continue;
+					}
 				}
 
 				if (needsPerPixelWrite)
 				{
-					__m128 red = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.r)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.r))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.r))), perspectiveW);
-
-					if (texture)
-						red = _mm_mul_ps(red, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 24), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					__m128 green = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.g)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.g))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.g))), perspectiveW);
-
-					if (texture)
-						green = _mm_mul_ps(green, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 16), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					__m128 blue = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.b)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.b))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.b))), perspectiveW);
-
-					if (texture)
-						blue = _mm_mul_ps(blue, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 8), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					__m128 alpha = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.a)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.a))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.a))), perspectiveW);
-
-					if (texture)
-						alpha = _mm_mul_ps(alpha, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(sampledTexels, _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					red = _mm_min_ps(_mm_max_ps(red, zeros), ones);
-					green = _mm_min_ps(_mm_max_ps(green, zeros), ones);
-					blue = _mm_min_ps(_mm_max_ps(blue, zeros), ones);
-					alpha = _mm_min_ps(_mm_max_ps(alpha, zeros), ones);
-
-					alignas(16) float sourceR[4], sourceG[4], sourceB[4], sourceA[4], depths[4];
+					alignas(16) float sourceR[4];
+					alignas(16) float sourceG[4];
+					alignas(16) float sourceB[4];
+					alignas(16) float sourceA[4];
+					alignas(16) float depths[4];
 
 					_mm_store_ps(sourceR, red);
 					_mm_store_ps(sourceG, green);
@@ -1356,11 +1255,6 @@ namespace
 						{
 							glm::vec4 source(sourceR[i], sourceG[i], sourceB[i], sourceA[i]);
 
-							if (!AlphaTestPasses(source.a))
-							{
-								continue;
-							}
-
 							colorRow[x + i] = BlendAndMaskScalar(source, colorRow[x + i], blendActive, blendSource, blendDestination, colorMask);
 
 							if (depthWrite && depthRow)
@@ -1372,96 +1266,19 @@ namespace
 				}
 				else
 				{
-					__m128 channel = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.r)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.r))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.r))), perspectiveW);
-
-					if (texture)
-						channel = _mm_mul_ps(channel, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 24), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					__m128i packedColor = _mm_slli_epi32(_mm_cvtps_epi32(
-						_mm_mul_ps(_mm_min_ps(_mm_max_ps(channel, zeros), ones), _mm_set1_ps(255.0f))), 24);
-
-					channel = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.g)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.g))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.g))), perspectiveW);
-
-					if (texture)
-						channel = _mm_mul_ps(channel, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 16), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(
-						_mm_mul_ps(_mm_min_ps(_mm_max_ps(channel, zeros), ones), _mm_set1_ps(255.0f))), 16));
-
-					channel = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.b)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.b))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.b))), perspectiveW);
-
-					if (texture)
-						channel = _mm_mul_ps(channel, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(sampledTexels, 8), _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(
-						_mm_mul_ps(_mm_min_ps(_mm_max_ps(channel, zeros), ones), _mm_set1_ps(255.0f))), 8));
-
-					channel = _mm_mul_ps(_mm_add_ps(_mm_add_ps(
-						_mm_mul_ps(weightW, _mm_set1_ps(color0OverW.a)),
-						_mm_mul_ps(weightU, _mm_set1_ps(color1OverW.a))),
-						_mm_mul_ps(weightV, _mm_set1_ps(color2OverW.a))), perspectiveW);
-
-					if (texture)
-						channel = _mm_mul_ps(channel, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(sampledTexels, _mm_set1_epi32(0xFF))), _mm_set1_ps(1.0f / 255.0f)));
-
-					packedColor = _mm_or_si128(packedColor, _mm_cvtps_epi32(
-						_mm_mul_ps(_mm_min_ps(_mm_max_ps(channel, zeros), ones), _mm_set1_ps(255.0f))));
-
-#ifdef OBSIDIAN_USE_SSE41
-					if (insideBits == 0x0F)
+					if (simdBlend)
 					{
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), packedColor);
-
-						if (depthWrite && depthRow)
-						{
-							_mm_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
+						BlendSourceAlphaSSE(red, green, blue, alpha, &colorRow[x]);
 					}
-					else
+
+					const __m128i packedColor = PackColorSSE(red, green, blue, alpha);
+
+					StoreColorMaskedSSE(&colorRow[x], packedColor, insideMask, insideBits);
+
+					if (depthWrite && depthRow)
 					{
-						__m128 oldColors = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&colorRow[x])));
-						__m128 newColors = _mm_castsi128_ps(packedColor);
-						__m128 blended = _mm_blendv_ps(oldColors, newColors, insideMask);
-
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), _mm_castps_si128(blended));
-
-						if (depthWrite && depthRow)
-						{
-							__m128 oldDepth = _mm_loadu_ps(&depthRow[x]);
-							__m128 newDepth = _mm_blendv_ps(oldDepth, interpolatedDepth, insideMask);
-
-							_mm_storeu_ps(&depthRow[x], newDepth);
-						}
+						StoreDepthMaskedSSE(&depthRow[x], interpolatedDepth, insideMask, insideBits);
 					}
-#else
-					alignas(16) uint32_t colors[4];
-					alignas(16) float depths[4];
-
-					_mm_store_si128(reinterpret_cast<__m128i*>(colors), packedColor);
-					_mm_store_ps(depths, interpolatedDepth);
-
-					for (int i = 0; i < 4; ++i)
-					{
-						if (insideBits & (1 << i))
-						{
-							colorRow[x + i] = colors[i];
-
-							if (depthWrite && depthRow)
-							{
-								depthRow[x + i] = depths[i];
-							}
-						}
-					}
-#endif
 				}
 			}
 
@@ -1485,40 +1302,33 @@ namespace
 					continue;
 				}
 
-				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x]))
+				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x], depthFunc))
 				{
 					continue;
 				}
 
-				const glm::vec4 colorInterpolated = w * color0OverW + u * color1OverW + v * color2OverW;
-				glm::vec4 color = colorInterpolated * correctedW;
-
-				if (texture)
+				for (uint32_t k = 0; k < varyingCount; ++k)
 				{
-					const glm::vec2 textureInterpolated = w * texCoord0OverW + u * texCoord1OverW + v * texCoord2OverW;
-					const glm::vec2 textureCoordinate = textureInterpolated * correctedW;
-
-					uint32_t texel = texture->Sample(textureCoordinate.x, textureCoordinate.y);
-
-					float r;
-					float g;
-					float b;
-					float a;
-
-					ObsidianGL::Graphics::UnpackColorToFloat(texel, r, g, b, a);
-
-					color.r *= r;
-					color.g *= g;
-					color.b *= b;
-					color.a *= a;
+					interpolatedScalar[k] = (w * varying0OverW[k] + u * varying1OverW[k] + v * varying2OverW[k]) * correctedW;
 				}
 
-				if (!AlphaTestPasses(color.a))
+				float rgba[4];
+
+				shader->FragmentScalar(interpolatedScalar, uniforms, ubo, ssbo, ssboCount, rgba);
+
+				if (rgba[3] < 0.0f)
 				{
 					continue;
 				}
 
-				if (needsPerPixelWrite)
+				glm::vec4 color(rgba[0], rgba[1], rgba[2], rgba[3]);
+
+				if (alphaTestActive && !AlphaTestPasses(color.a, alphaFunc, alphaReference))
+				{
+					continue;
+				}
+
+				if (blendActive || !colorMaskAllOn)
 				{
 					colorRow[x] = BlendAndMaskScalar(color, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
 				}
@@ -1536,831 +1346,142 @@ namespace
 	}
 #endif
 
-	void RasterizeTriangle3D(const glm::vec4& p_vertex0, const glm::vec4& p_vertex1, const glm::vec4& p_vertex2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void RasterizeTriangleSetup(const ObsidianGL::Rasterization::TriangleSetup& p_triangleSetup, const float* p_varying0OverW, const float* p_varying1OverW, const float* p_varying2OverW, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
-		if (GetActiveProgram())
+#if defined(OBSIDIAN_USE_AVX2)
+		if (p_state.Shader && p_state.Shader->FragmentSimd)
 		{
-			RasterizeTriangle3D_Scalar(p_vertex0, p_vertex1, p_vertex2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			RasterizeTriangle3D_AVX2(p_triangleSetup, p_varying0OverW, p_varying1OverW, p_varying2OverW, p_state, p_clipBounds);
 
 			return;
 		}
-
-#ifdef OBSIDIAN_USE_AVX2
-		RasterizeTriangle3D_AVX2(p_vertex0, p_vertex1, p_vertex2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
 #elif defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
-		RasterizeTriangle3D_SSE(p_vertex0, p_vertex1, p_vertex2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
-#else
-		RasterizeTriangle3D_Scalar(p_vertex0, p_vertex1, p_vertex2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+		if (p_state.Shader && p_state.Shader->FragmentSimd)
+		{
+			RasterizeTriangle3D_SSE(p_triangleSetup, p_varying0OverW, p_varying1OverW, p_varying2OverW, p_state, p_clipBounds);
+
+			return;
+		}
 #endif
+		RasterizeTriangle3D_Scalar(p_triangleSetup, p_varying0OverW, p_varying1OverW, p_varying2OverW, p_state, p_clipBounds);
 	}
 
-	void RasterizePoint(const glm::vec4& p_clipPosition, const glm::vec4& p_color, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1)
+	void RasterizeTriangle3D(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
+	{
+		if (!currentRenderContext.CurrentColorBuffer || !p_state.Shader)
+		{
+			return;
+		}
+
+		ObsidianGL::Rasterization::TriangleSetup triangleSetup;
+		bool swapWinding = false;
+
+		if (!SetupTriangle(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_state, triangleSetup, swapWinding))
+		{
+			return;
+		}
+
+		const float* varying1 = swapWinding ? p_varying2 : p_varying1;
+		const float* varying2 = swapWinding ? p_varying1 : p_varying2;
+
+		const uint32_t varyingCount = p_state.Shader->VaryingFloatCount;
+
+		float varying0OverW[OGL_MAX_VARYING_FLOATS];
+		float varying1OverW[OGL_MAX_VARYING_FLOATS];
+		float varying2OverW[OGL_MAX_VARYING_FLOATS];
+
+		for (uint32_t k = 0; k < varyingCount; ++k)
+		{
+			varying0OverW[k] = p_varying0[k] * triangleSetup.InvW0;
+			varying1OverW[k] = varying1[k] * triangleSetup.InvW1;
+			varying2OverW[k] = varying2[k] * triangleSetup.InvW2;
+		}
+
+		RasterizeTriangleSetup(triangleSetup, varying0OverW, varying1OverW, varying2OverW, p_state, p_clipBounds);
+	}
+
+	glm::vec4 ShadeFragmentScalar(const float* p_varyings, const ObsidianGL::Rasterization::RasterizationState& p_state)
+	{
+		const ObsidianGL::Shading::Shader* shader = p_state.Shader;
+
+		if (!shader || !shader->FragmentScalar)
+		{
+			return glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
+		}
+
+		float rgba[4];
+
+		shader->FragmentScalar(p_varyings, p_state.Uniforms, p_state.UBO, p_state.SSBO, p_state.SSBOCount, rgba);
+
+		return glm::vec4(rgba[0], rgba[1], rgba[2], rgba[3]);
+	}
+
+	void RasterizePoint(const glm::vec4& p_clipPosition, const float* p_varying, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
 		if (!currentRenderContext.CurrentColorBuffer)
 		{
 			return;
 		}
 
-		const float w = p_clipPosition.w;
-
-		if (w <= 0.0f)
+		if (p_clipPosition.w <= 0.0f)
 		{
 			return;
 		}
 
-		const float absX = std::abs(p_clipPosition.x);
-		const float absY = std::abs(p_clipPosition.y);
-		const float absZ = std::abs(p_clipPosition.z);
+		const float invW = 1.0f / p_clipPosition.w;
+		const glm::vec3 ndc = glm::vec3(p_clipPosition) * invW;
 
-		if (absX > w || absY > w || absZ > w)
-		{
-			return;
-		}
-
-		const uint32_t width = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t height = currentRenderContext.CurrentColorBuffer->Height;
-
-		const float invW = 1.0f / w;
-		const float ndcX = p_clipPosition.x * invW;
-		const float ndcY = p_clipPosition.y * invW;
-		const float ndcZ = p_clipPosition.z * invW;
-
-		const float screenX = NdcToScreenX(ndcX);
-		const float screenY = NdcToScreenY(ndcY);
-
-		const float depth = ndcZ * 0.5f + 0.5f;
+		const float depth = ndc.z * 0.5f + 0.5f;
 
 		if (depth < 0.0f || depth > 1.0f)
 		{
 			return;
 		}
 
-		const bool depthTest = IsDepthTestActive();
-		const bool depthWrite = IsDepthWriteActive();
+		const int32_t centerX = static_cast<int32_t>(NdcToScreenX(ndc.x));
+		const int32_t centerY = static_cast<int32_t>(NdcToScreenY(ndc.y));
 
-		const ObsidianGL::Graphics::Texture* texture = GetActiveTexture();
+		const int32_t halfSize = std::max(0, static_cast<int32_t>(currentRenderContext.PointSize * 0.5f));
 
-		glm::vec4 finalColor = p_color;
+		const bool depthTest = p_state.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		const bool depthWrite = p_state.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		const uint16_t depthFunc = p_state.DepthFunc;
+		const bool blendActive = p_state.BlendEnabled;
+		const uint16_t blendSource = p_state.BlendSource;
+		const uint16_t blendDestination = p_state.BlendDestination;
+		const ColorMask colorMask{ .R = p_state.ColorMaskR, .G = p_state.ColorMaskG, .B = p_state.ColorMaskB, .A = p_state.ColorMaskA };
+		const bool alphaTestActive = p_state.AlphaTestEnabled;
 
-		if (texture != nullptr)
-		{
-			uint32_t texel0 = texture->Sample(p_textureCoordinate0.x, p_textureCoordinate0.y);
+		glm::vec4 color = ShadeFragmentScalar(p_varying, p_state);
 
-			float r0;
-			float g0;
-			float b0;
-			float a0;
-
-			ObsidianGL::Graphics::UnpackColorToFloat(texel0, r0, g0, b0, a0);
-			finalColor *= glm::vec4(r0, g0, b0, a0);
-
-			uint32_t texel1 = texture->Sample(p_textureCoordinate1.x, p_textureCoordinate1.y);
-
-			float r1;
-			float g1;
-			float b1;
-			float a1;
-
-			ObsidianGL::Graphics::UnpackColorToFloat(texel1, r1, g1, b1, a1);
-			finalColor *= glm::vec4(r1, g1, b1, a1);
-		}
-
-		const uint32_t packedColor = ObsidianGL::Graphics::PackColor(finalColor);
-
-		const float pointSize = currentRenderContext.PointSize;
-		const float halfSize = pointSize * 0.5f;
-
-		const int32_t startX = std::max(OBSIDIAN_TILE_CLIP_MIN_X, static_cast<int32_t>(std::floor(screenX - halfSize)));
-		const int32_t endX = std::min(OBSIDIAN_TILE_CLIP_MAX_X, static_cast<int32_t>(std::ceil(screenX + halfSize)));
-		const int32_t startY = std::max(OBSIDIAN_TILE_CLIP_MIN_Y, static_cast<int32_t>(std::floor(screenY - halfSize)));
-		const int32_t endY = std::min(OBSIDIAN_TILE_CLIP_MAX_Y, static_cast<int32_t>(std::ceil(screenY + halfSize)));
-
-		if (startX > endX || startY > endY)
+		if (color.a < 0.0f)
 		{
 			return;
 		}
 
-		const bool blendActive = IsBlendActive();
-		const uint16_t blendSource = GetBlendSourceFactor();
-		const uint16_t blendDestination = GetBlendDestinationFactor();
-		const ColorMask colorMask = GetColorMask();
-		const bool alphaTestActive = IsAlphaTestActive();
-		const bool needsPerPixelWrite = blendActive || alphaTestActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
+		if (alphaTestActive && !AlphaTestPasses(color.a, p_state.AlphaFunc, p_state.AlphaRef))
+		{
+			return;
+		}
 
-		for (int32_t y = startY; y <= endY; ++y)
+		const int32_t minX = std::max(centerX - halfSize, p_clipBounds.MinX);
+		const int32_t minY = std::max(centerY - halfSize, p_clipBounds.MinY);
+		const int32_t maxX = std::min(centerX + halfSize, p_clipBounds.MaxX);
+		const int32_t maxY = std::min(centerY + halfSize, p_clipBounds.MaxY);
+
+		for (int32_t y = minY; y <= maxY; ++y)
 		{
 			RGBA8* colorRow = currentRenderContext.CurrentColorBuffer->GetRow(static_cast<uint32_t>(y));
 			Depth* depthRow = (depthTest || depthWrite) ? currentRenderContext.CurrentDepthBuffer->GetRow(static_cast<uint32_t>(y)) : nullptr;
 
-			int32_t x = startX;
-
-			if (needsPerPixelWrite)
+			for (int32_t x = minX; x <= maxX; ++x)
 			{
-				for (; x <= endX; ++x)
-				{
-					if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x]))
-					{
-						continue;
-					}
-
-					if (!AlphaTestPasses(finalColor.a))
-					{
-						continue;
-					}
-
-					colorRow[x] = BlendAndMaskScalar(finalColor, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
-
-					if (depthWrite && depthRow)
-					{
-						depthRow[x] = depth;
-					}
-				}
-			}
-			else
-			{
-#ifdef OBSIDIAN_USE_AVX2
-				const __m256 interpolatedDepth = _mm256_set1_ps(depth);
-				const __m256i packedColorVector = _mm256_set1_epi32(static_cast<int32_t>(packedColor));
-
-				for (; x + 7 <= endX; x += 8)
-				{
-					if (depthTest && depthRow)
-					{
-						__m256 bufferedDepth = _mm256_loadu_ps(&depthRow[x]);
-						__m256 depthPassMask = DepthPassesAVX2(interpolatedDepth, bufferedDepth);
-
-						int passBits = _mm256_movemask_ps(depthPassMask);
-
-						if (passBits == 0)
-						{
-							continue;
-						}
-
-						if (passBits == 0xFF)
-						{
-							_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), packedColorVector);
-
-							if (depthWrite)
-							{
-								_mm256_storeu_ps(&depthRow[x], interpolatedDepth);
-							}
-						}
-						else
-						{
-							__m256 oldColors = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&colorRow[x])));
-							__m256 newColors = _mm256_castsi256_ps(packedColorVector);
-							__m256 blended = _mm256_blendv_ps(oldColors, newColors, depthPassMask);
-
-							_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), _mm256_castps_si256(blended));
-
-							if (depthWrite)
-							{
-								__m256 oldDepth = _mm256_loadu_ps(&depthRow[x]);
-								__m256 newDepth = _mm256_blendv_ps(oldDepth, interpolatedDepth, depthPassMask);
-
-								_mm256_storeu_ps(&depthRow[x], newDepth);
-							}
-						}
-					}
-					else
-					{
-						_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), packedColorVector);
-
-						if (depthWrite && depthRow)
-						{
-							_mm256_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
-					}
-				}
-#elif defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
-				const __m128 interpolatedDepth = _mm_set1_ps(depth);
-				const __m128i packedColorVector = _mm_set1_epi32(static_cast<int32_t>(packedColor));
-
-				for (; x + 3 <= endX; x += 4)
-				{
-					if (depthTest && depthRow)
-					{
-						__m128 bufferedDepth = _mm_loadu_ps(&depthRow[x]);
-						__m128 depthPassMask = DepthPassesSSE(interpolatedDepth, bufferedDepth);
-
-						int passBits = _mm_movemask_ps(depthPassMask);
-
-						if (passBits == 0)
-						{
-							continue;
-						}
-
-#ifdef OBSIDIAN_USE_SSE41
-						if (passBits == 0x0F)
-						{
-							_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), packedColorVector);
-
-							if (depthWrite)
-							{
-								_mm_storeu_ps(&depthRow[x], interpolatedDepth);
-							}
-						}
-						else
-						{
-							__m128 oldColors = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&colorRow[x])));
-							__m128 newColors = _mm_castsi128_ps(packedColorVector);
-							__m128 blended = _mm_blendv_ps(oldColors, newColors, depthPassMask);
-
-							_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), _mm_castps_si128(blended));
-
-							if (depthWrite)
-							{
-								__m128 oldDepth = _mm_loadu_ps(&depthRow[x]);
-								__m128 newDepth = _mm_blendv_ps(oldDepth, interpolatedDepth, depthPassMask);
-
-								_mm_storeu_ps(&depthRow[x], newDepth);
-							}
-						}
-#else
-						for (int i = 0; i < 4; ++i)
-						{
-							if (passBits & (1 << i))
-							{
-								colorRow[x + i] = packedColor;
-
-								if (depthWrite)
-								{
-									depthRow[x + i] = depth;
-								}
-							}
-						}
-#endif
-					}
-					else
-					{
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), packedColorVector);
-
-						if (depthWrite && depthRow)
-						{
-							_mm_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
-					}
-				}
-#endif
-
-				for (; x <= endX; ++x)
-				{
-					if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x]))
-					{
-						continue;
-					}
-
-					colorRow[x] = packedColor;
-
-					if (depthWrite && depthRow)
-					{
-						depthRow[x] = depth;
-					}
-				}
-			}
-		}
-	}
-
-	void RasterizeLine(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1)
-	{
-		if (!currentRenderContext.CurrentColorBuffer)
-		{
-			return;
-		}
-
-		const float w0 = p_clipPosition0.w;
-		const float w1 = p_clipPosition1.w;
-
-		if (w0 <= 0.0f && w1 <= 0.0f)
-		{
-			return;
-		}
-
-		if ((p_clipPosition0.x < -w0 && p_clipPosition1.x < -w1)
-			|| (p_clipPosition0.x > w0 && p_clipPosition1.x > w1)
-			|| (p_clipPosition0.y < -w0 && p_clipPosition1.y < -w1)
-			|| (p_clipPosition0.y > w0 && p_clipPosition1.y > w1)
-			|| (p_clipPosition0.z < -w0 && p_clipPosition1.z < -w1)
-			|| (p_clipPosition0.z > w0 && p_clipPosition1.z > w1))
-		{
-			return;
-		}
-
-		const uint32_t width = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t height = currentRenderContext.CurrentColorBuffer->Height;
-
-		auto ProjectToScreen = [&](const glm::vec4& clipPosition, glm::vec2& screen, float& depth, float& invW)
-			{
-				if (clipPosition.w <= 0.0f)
-				{
-					return false;
-				}
-
-				invW = 1.0f / clipPosition.w;
-				const float ndcX = clipPosition.x * invW;
-				const float ndcY = clipPosition.y * invW;
-				const float ndcZ = clipPosition.z * invW;
-
-				screen.x = NdcToScreenX(ndcX);
-				screen.y = NdcToScreenY(ndcY);
-				depth = ndcZ * 0.5f + 0.5f;
-
-				return true;
-			};
-
-		glm::vec2 screen0;
-		glm::vec2 screen1;
-		float depth0;
-		float depth1;
-		float invW0;
-		float invW1;
-
-		if (!ProjectToScreen(p_clipPosition0, screen0, depth0, invW0))
-		{
-			return;
-		}
-
-		if (!ProjectToScreen(p_clipPosition1, screen1, depth1, invW1))
-		{
-			return;
-		}
-
-		const bool depthTest = IsDepthTestActive();
-		const bool depthWrite = IsDepthWriteActive();
-
-		const ObsidianGL::Graphics::Texture* texture = GetActiveTexture();
-
-		glm::vec4 finalColor0 = p_color0;
-		glm::vec4 finalColor1 = p_color1;
-
-		if (texture != nullptr)
-		{
-			uint32_t texel0 = texture->Sample(p_textureCoordinate0.x, p_textureCoordinate0.y);
-
-			float r0;
-			float g0;
-			float b0;
-			float a0;
-
-			ObsidianGL::Graphics::UnpackColorToFloat(texel0, r0, g0, b0, a0);
-			finalColor0 *= glm::vec4(r0, g0, b0, a0);
-
-			uint32_t texel1 = texture->Sample(p_textureCoordinate1.x, p_textureCoordinate1.y);
-
-			float r1;
-			float g1;
-			float b1;
-			float a1;
-
-			ObsidianGL::Graphics::UnpackColorToFloat(texel1, r1, g1, b1, a1);
-			finalColor1 *= glm::vec4(r1, g1, b1, a1);
-		}
-
-		const float lineWidth = currentRenderContext.LineWidth;
-		const float halfWidth = lineWidth * 0.5f;
-		const float halfWidthSquared = halfWidth * halfWidth;
-
-		const float deltaX = screen1.x - screen0.x;
-		const float deltaY = screen1.y - screen0.y;
-		const float lineLengthSquared = deltaX * deltaX + deltaY * deltaY;
-
-		if (lineLengthSquared < 0.0001f)
-		{
-			const float midDepth = (depth0 + depth1) * 0.5f;
-			const glm::vec4 midColor = (finalColor0 + finalColor1) * 0.5f;
-
-			const bool blendActiveLocal = IsBlendActive();
-			const uint16_t blendSourceLocal = GetBlendSourceFactor();
-			const uint16_t blendDestinationLocal = GetBlendDestinationFactor();
-			const ColorMask colorMaskLocal = GetColorMask();
-			const bool alphaTestActiveLocal = IsAlphaTestActive();
-			const bool needsBlendMask = blendActiveLocal || alphaTestActiveLocal || !colorMaskLocal.R || !colorMaskLocal.G || !colorMaskLocal.B || !colorMaskLocal.A;
-
-			const uint32_t packedColor = ObsidianGL::Graphics::PackColor(midColor);
-
-			const int32_t startX = std::max(OBSIDIAN_TILE_CLIP_MIN_X, static_cast<int32_t>(std::floor(screen0.x - halfWidth)));
-			const int32_t endX = std::min(OBSIDIAN_TILE_CLIP_MAX_X, static_cast<int32_t>(std::ceil(screen0.x + halfWidth)));
-			const int32_t startY = std::max(OBSIDIAN_TILE_CLIP_MIN_Y, static_cast<int32_t>(std::floor(screen0.y - halfWidth)));
-			const int32_t endY = std::min(OBSIDIAN_TILE_CLIP_MAX_Y, static_cast<int32_t>(std::ceil(screen0.y + halfWidth)));
-
-			for (int32_t y = startY; y <= endY; ++y)
-			{
-				RGBA8* colorRow = currentRenderContext.CurrentColorBuffer->GetRow(static_cast<uint32_t>(y));
-				Depth* depthRow = (depthTest || depthWrite) ? currentRenderContext.CurrentDepthBuffer->GetRow(static_cast<uint32_t>(y)) : nullptr;
-
-				for (int32_t x = startX; x <= endX; ++x)
-				{
-					const float dx = static_cast<float>(x) + 0.5f - screen0.x;
-					const float dy = static_cast<float>(y) + 0.5f - screen0.y;
-
-					if (dx * dx + dy * dy > halfWidthSquared)
-					{
-						continue;
-					}
-
-					if (depthTest && depthRow && midDepth >= depthRow[x])
-					{
-						continue;
-					}
-
-					if (needsBlendMask)
-					{
-						if (!AlphaTestPasses(midColor.a))
-						{
-							continue;
-						}
-
-						colorRow[x] = BlendAndMaskScalar(midColor, colorRow[x], blendActiveLocal, blendSourceLocal, blendDestinationLocal, colorMaskLocal);
-					}
-					else
-					{
-						colorRow[x] = packedColor;
-					}
-
-					if (depthWrite && depthRow)
-					{
-						depthRow[x] = midDepth;
-					}
-				}
-			}
-
-			return;
-		}
-
-		const float invLineLengthSquared = 1.0f / lineLengthSquared;
-
-		const int32_t screenWidthMax = static_cast<int32_t>(width - 1);
-		const int32_t screenHeightMax = static_cast<int32_t>(height - 1);
-
-		const int32_t startX = std::max(OBSIDIAN_TILE_CLIP_MIN_X, static_cast<int32_t>(std::floor(std::min(screen0.x, screen1.x) - halfWidth - 1.0f)));
-		const int32_t endX = std::min(OBSIDIAN_TILE_CLIP_MAX_X, static_cast<int32_t>(std::ceil(std::max(screen0.x, screen1.x) + halfWidth + 1.0f)));
-		const int32_t startY = std::max(OBSIDIAN_TILE_CLIP_MIN_Y, static_cast<int32_t>(std::floor(std::min(screen0.y, screen1.y) - halfWidth - 1.0f)));
-		const int32_t endY = std::min(OBSIDIAN_TILE_CLIP_MAX_Y, static_cast<int32_t>(std::ceil(std::max(screen0.y, screen1.y) + halfWidth + 1.0f)));
-
-		if (startX > endX || startY > endY)
-		{
-			return;
-		}
-
-		const bool blendActive = IsBlendActive();
-		const uint16_t blendSource = GetBlendSourceFactor();
-		const uint16_t blendDestination = GetBlendDestinationFactor();
-		const ColorMask colorMask = GetColorMask();
-		const bool alphaTestActive = IsAlphaTestActive();
-		const bool needsPerPixelWrite = blendActive || alphaTestActive || !colorMask.R || !colorMask.G || !colorMask.B || !colorMask.A;
-
-		for (int32_t y = startY; y <= endY; ++y)
-		{
-			RGBA8* colorRow = currentRenderContext.CurrentColorBuffer->GetRow(static_cast<uint32_t>(y));
-			Depth* depthRow = (depthTest || depthWrite) ? currentRenderContext.CurrentDepthBuffer->GetRow(static_cast<uint32_t>(y)) : nullptr;
-
-			const float pixelCenterY = static_cast<float>(y) + 0.5f;
-			const float pixelCenterYOffset = pixelCenterY - screen0.y;
-
-			int32_t x = startX;
-
-#ifdef OBSIDIAN_USE_AVX2
-			const __m256 lineDeltaX = _mm256_set1_ps(deltaX);
-			const __m256 lineDeltaY = _mm256_set1_ps(deltaY);
-
-			const __m256 inverseLineLengthSquared = _mm256_set1_ps(invLineLengthSquared);
-
-			const __m256 lineStartX = _mm256_set1_ps(screen0.x);
-			const __m256 lineStartY = _mm256_set1_ps(screen0.y);
-
-			const __m256 halfWidthSquaredVector = _mm256_set1_ps(halfWidthSquared);
-
-			const __m256 lineStartDepth = _mm256_set1_ps(depth0);
-			const __m256 lineEndDepth = _mm256_set1_ps(depth1);
-
-			const __m256 pixelYMinusStartY = _mm256_set1_ps(pixelCenterYOffset);
-
-			const __m256 startRed = _mm256_set1_ps(finalColor0.r);
-			const __m256 startGreen = _mm256_set1_ps(finalColor0.g);
-			const __m256 startBlue = _mm256_set1_ps(finalColor0.b);
-			const __m256 startAlpha = _mm256_set1_ps(finalColor0.a);
-			const __m256 endRed = _mm256_set1_ps(finalColor1.r);
-			const __m256 endGreen = _mm256_set1_ps(finalColor1.g);
-			const __m256 endBlue = _mm256_set1_ps(finalColor1.b);
-			const __m256 endAlpha = _mm256_set1_ps(finalColor1.a);
-
-			for (; x + 7 <= endX; x += 8)
-			{
-				__m256 pixelX = _mm256_add_ps(_mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), _mm256_set_ps(7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f)), _mm256_set1_ps(0.5f));
-
-				__m256 pixelXMinusStartX = _mm256_sub_ps(pixelX, lineStartX);
-
-				__m256 lineT = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(pixelXMinusStartX, lineDeltaX), _mm256_mul_ps(pixelYMinusStartY, lineDeltaY)), inverseLineLengthSquared);
-
-				lineT = _mm256_min_ps(_mm256_max_ps(lineT, _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
-
-				__m256 closestX = _mm256_add_ps(lineStartX, _mm256_mul_ps(lineT, lineDeltaX));
-				__m256 closestY = _mm256_add_ps(lineStartY, _mm256_mul_ps(lineT, lineDeltaY));
-
-				__m256 pixelDistanceX = _mm256_sub_ps(pixelX, closestX);
-				__m256 pixelDistanceY = _mm256_sub_ps(_mm256_set1_ps(pixelCenterY), closestY);
-				__m256 pixelDistanceSquared = _mm256_add_ps(_mm256_mul_ps(pixelDistanceX, pixelDistanceX), _mm256_mul_ps(pixelDistanceY, pixelDistanceY));
-
-				__m256 insideMask = _mm256_cmp_ps(pixelDistanceSquared, halfWidthSquaredVector, _CMP_LE_OQ);
-
-				int insideBits = _mm256_movemask_ps(insideMask);
-
-				if (insideBits == 0)
+				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x], depthFunc))
 				{
 					continue;
 				}
 
-				__m256 interpolatedDepth = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), lineT), lineStartDepth), _mm256_mul_ps(lineT, lineEndDepth));
-
-				__m256 depthValidMask = _mm256_and_ps(_mm256_cmp_ps(interpolatedDepth, _mm256_setzero_ps(), _CMP_GE_OQ), _mm256_cmp_ps(interpolatedDepth, _mm256_set1_ps(1.0f), _CMP_LE_OQ));
-
-				insideMask = _mm256_and_ps(insideMask, depthValidMask);
-
-				if (depthTest && depthRow)
-				{
-					__m256 bufferedDepth = _mm256_loadu_ps(&depthRow[x]);
-					__m256 depthPassMask = DepthPassesAVX2(interpolatedDepth, bufferedDepth);
-
-					insideMask = _mm256_and_ps(insideMask, depthPassMask);
-				}
-
-				insideBits = _mm256_movemask_ps(insideMask);
-
-				if (insideBits == 0)
-				{
-					continue;
-				}
-
-				__m256 oneMinusLineT = _mm256_sub_ps(_mm256_set1_ps(1.0f), lineT);
-
-				__m256 red = _mm256_add_ps(_mm256_mul_ps(oneMinusLineT, startRed), _mm256_mul_ps(lineT, endRed));
-				__m256 green = _mm256_add_ps(_mm256_mul_ps(oneMinusLineT, startGreen), _mm256_mul_ps(lineT, endGreen));
-				__m256 blue = _mm256_add_ps(_mm256_mul_ps(oneMinusLineT, startBlue), _mm256_mul_ps(lineT, endBlue));
-				__m256 alpha = _mm256_add_ps(_mm256_mul_ps(oneMinusLineT, startAlpha), _mm256_mul_ps(lineT, endAlpha));
-
-				if (needsPerPixelWrite)
-				{
-					alignas(32) float sourceR[8], sourceG[8], sourceB[8], sourceA[8], depths[8];
-
-					_mm256_store_ps(sourceR, red);
-					_mm256_store_ps(sourceG, green);
-					_mm256_store_ps(sourceB, blue);
-					_mm256_store_ps(sourceA, alpha);
-					_mm256_store_ps(depths, interpolatedDepth);
-
-					for (int i = 0; i < 8; ++i)
-					{
-						if (insideBits & (1 << i))
-						{
-							glm::vec4 source(sourceR[i], sourceG[i], sourceB[i], sourceA[i]);
-
-							if (!AlphaTestPasses(source.a))
-							{
-								continue;
-							}
-
-							colorRow[x + i] = BlendAndMaskScalar(source, colorRow[x + i], blendActive, blendSource, blendDestination, colorMask);
-
-							if (depthWrite && depthRow)
-							{
-								depthRow[x + i] = depths[i];
-							}
-						}
-					}
-				}
-				else
-				{
-					__m256i packedColor = _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(red, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)), _mm256_set1_ps(255.0f))), 24);
-					packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(green, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)), _mm256_set1_ps(255.0f))), 16));
-					packedColor = _mm256_or_si256(packedColor, _mm256_slli_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(blue, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)), _mm256_set1_ps(255.0f))), 8));
-					packedColor = _mm256_or_si256(packedColor, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(alpha, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)), _mm256_set1_ps(255.0f))));
-
-					if (insideBits == 0xFF)
-					{
-						_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), packedColor);
-
-						if (depthWrite && depthRow)
-						{
-							_mm256_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
-					}
-					else
-					{
-						__m256 oldColors = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&colorRow[x])));
-						__m256 newColors = _mm256_castsi256_ps(packedColor);
-						__m256 blended = _mm256_blendv_ps(oldColors, newColors, insideMask);
-
-						_mm256_storeu_si256(reinterpret_cast<__m256i*>(&colorRow[x]), _mm256_castps_si256(blended));
-
-						if (depthWrite && depthRow)
-						{
-							__m256 oldDepth = _mm256_loadu_ps(&depthRow[x]);
-							__m256 newDepth = _mm256_blendv_ps(oldDepth, interpolatedDepth, insideMask);
-
-							_mm256_storeu_ps(&depthRow[x], newDepth);
-						}
-					}
-				}
-			}
-#elif defined(OBSIDIAN_USE_SSE) || defined(OBSIDIAN_USE_SSE41)
-			const __m128 lineDeltaX = _mm_set1_ps(deltaX);
-			const __m128 lineDeltaY = _mm_set1_ps(deltaY);
-			const __m128 inverseLineLengthSquared = _mm_set1_ps(invLineLengthSquared);
-			const __m128 lineStartX = _mm_set1_ps(screen0.x);
-			const __m128 lineStartY = _mm_set1_ps(screen0.y);
-			const __m128 halfWidthSquaredVector = _mm_set1_ps(halfWidthSquared);
-			const __m128 lineStartDepth = _mm_set1_ps(depth0);
-			const __m128 lineEndDepth = _mm_set1_ps(depth1);
-			const __m128 zeros = _mm_setzero_ps();
-			const __m128 pixelYMinusStartY = _mm_set1_ps(pixelCenterYOffset);
-			const __m128 startRed = _mm_set1_ps(finalColor0.r);
-			const __m128 startGreen = _mm_set1_ps(finalColor0.g);
-			const __m128 startBlue = _mm_set1_ps(finalColor0.b);
-			const __m128 startAlpha = _mm_set1_ps(finalColor0.a);
-			const __m128 endRed = _mm_set1_ps(finalColor1.r);
-			const __m128 endGreen = _mm_set1_ps(finalColor1.g);
-			const __m128 endBlue = _mm_set1_ps(finalColor1.b);
-			const __m128 endAlpha = _mm_set1_ps(finalColor1.a);
-
-			for (; x + 3 <= endX; x += 4)
-			{
-				__m128 pixelX = _mm_add_ps(_mm_add_ps(_mm_set1_ps(static_cast<float>(x)), _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f)), _mm_set1_ps(0.5f));
-				__m128 pixelXMinusStartX = _mm_sub_ps(pixelX, lineStartX);
-				__m128 lineT = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(pixelXMinusStartX, lineDeltaX), _mm_mul_ps(pixelYMinusStartY, lineDeltaY)), inverseLineLengthSquared);
-				lineT = _mm_min_ps(_mm_max_ps(lineT, zeros), _mm_set1_ps(1.0f));
-
-				__m128 closestX = _mm_add_ps(lineStartX, _mm_mul_ps(lineT, lineDeltaX));
-				__m128 closestY = _mm_add_ps(lineStartY, _mm_mul_ps(lineT, lineDeltaY));
-				__m128 pixelDistanceX = _mm_sub_ps(pixelX, closestX);
-				__m128 pixelDistanceY = _mm_sub_ps(_mm_set1_ps(pixelCenterY), closestY);
-				__m128 pixelDistanceSquared = _mm_add_ps(_mm_mul_ps(pixelDistanceX, pixelDistanceX), _mm_mul_ps(pixelDistanceY, pixelDistanceY));
-				__m128 insideMask = _mm_cmple_ps(pixelDistanceSquared, halfWidthSquaredVector);
-				int insideBits = _mm_movemask_ps(insideMask);
-
-				if (insideBits == 0)
-				{
-					continue;
-				}
-
-				__m128 interpolatedDepth = _mm_add_ps(_mm_mul_ps(_mm_sub_ps(_mm_set1_ps(1.0f), lineT), lineStartDepth), _mm_mul_ps(lineT, lineEndDepth));
-				__m128 depthValidMask = _mm_and_ps(_mm_cmpge_ps(interpolatedDepth, zeros), _mm_cmple_ps(interpolatedDepth, _mm_set1_ps(1.0f)));
-
-				insideMask = _mm_and_ps(insideMask, depthValidMask);
-
-				if (depthTest && depthRow)
-				{
-					__m128 bufferedDepth = _mm_loadu_ps(&depthRow[x]);
-					__m128 depthPassMask = DepthPassesSSE(interpolatedDepth, bufferedDepth);
-
-					insideMask = _mm_and_ps(insideMask, depthPassMask);
-				}
-
-				insideBits = _mm_movemask_ps(insideMask);
-
-				if (insideBits == 0)
-				{
-					continue;
-				}
-
-				__m128 oneMinusLineT = _mm_sub_ps(_mm_set1_ps(1.0f), lineT);
-				__m128 red = _mm_add_ps(_mm_mul_ps(oneMinusLineT, startRed), _mm_mul_ps(lineT, endRed));
-				__m128 green = _mm_add_ps(_mm_mul_ps(oneMinusLineT, startGreen), _mm_mul_ps(lineT, endGreen));
-				__m128 blue = _mm_add_ps(_mm_mul_ps(oneMinusLineT, startBlue), _mm_mul_ps(lineT, endBlue));
-				__m128 alpha = _mm_add_ps(_mm_mul_ps(oneMinusLineT, startAlpha), _mm_mul_ps(lineT, endAlpha));
-
-				if (needsPerPixelWrite)
-				{
-					alignas(16) float sourceR[4], sourceG[4], sourceB[4], sourceA[4], depths[4];
-
-					_mm_store_ps(sourceR, red);
-					_mm_store_ps(sourceG, green);
-					_mm_store_ps(sourceB, blue);
-					_mm_store_ps(sourceA, alpha);
-					_mm_store_ps(depths, interpolatedDepth);
-
-					for (int i = 0; i < 4; ++i)
-					{
-						if (insideBits & (1 << i))
-						{
-							glm::vec4 source(sourceR[i], sourceG[i], sourceB[i], sourceA[i]);
-
-							if (!AlphaTestPasses(source.a))
-							{
-								continue;
-							}
-
-							colorRow[x + i] = BlendAndMaskScalar(source, colorRow[x + i], blendActive, blendSource, blendDestination, colorMask);
-
-							if (depthWrite && depthRow)
-							{
-								depthRow[x + i] = depths[i];
-							}
-						}
-					}
-				}
-				else
-				{
-					__m128i packedColor = _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_min_ps(_mm_max_ps(red, zeros), _mm_set1_ps(1.0f)), _mm_set1_ps(255.0f))), 24);
-					packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_min_ps(_mm_max_ps(green, zeros), _mm_set1_ps(1.0f)), _mm_set1_ps(255.0f))), 16));
-					packedColor = _mm_or_si128(packedColor, _mm_slli_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_min_ps(_mm_max_ps(blue, zeros), _mm_set1_ps(1.0f)), _mm_set1_ps(255.0f))), 8));
-					packedColor = _mm_or_si128(packedColor, _mm_cvtps_epi32(_mm_mul_ps(_mm_min_ps(_mm_max_ps(alpha, zeros), _mm_set1_ps(1.0f)), _mm_set1_ps(255.0f))));
-
-#ifdef OBSIDIAN_USE_SSE41
-					if (insideBits == 0x0F)
-					{
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), packedColor);
-
-						if (depthWrite && depthRow)
-						{
-							_mm_storeu_ps(&depthRow[x], interpolatedDepth);
-						}
-					}
-					else
-					{
-						__m128 oldColors = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&colorRow[x])));
-						__m128 newColors = _mm_castsi128_ps(packedColor);
-						__m128 blended = _mm_blendv_ps(oldColors, newColors, insideMask);
-
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(&colorRow[x]), _mm_castps_si128(blended));
-
-						if (depthWrite && depthRow)
-						{
-							__m128 oldDepth = _mm_loadu_ps(&depthRow[x]);
-							__m128 newDepth = _mm_blendv_ps(oldDepth, interpolatedDepth, insideMask);
-
-							_mm_storeu_ps(&depthRow[x], newDepth);
-						}
-					}
-#else
-					alignas(16) uint32_t colors[4];
-					alignas(16) float depths[4];
-
-					_mm_store_si128(reinterpret_cast<__m128i*>(colors), packedColor);
-					_mm_store_ps(depths, interpolatedDepth);
-
-					for (int i = 0; i < 4; ++i)
-					{
-						if (insideBits & (1 << i))
-						{
-							colorRow[x + i] = colors[i];
-
-							if (depthWrite && depthRow)
-							{
-								depthRow[x + i] = depths[i];
-							}
-						}
-					}
-#endif
-				}
-			}
-#endif
-
-			for (; x <= endX; ++x)
-			{
-				const float pixelCenterX = static_cast<float>(x) + 0.5f;
-				const float pixelCenterXOffset = pixelCenterX - screen0.x;
-				float t = (pixelCenterXOffset * deltaX + pixelCenterYOffset * deltaY) * invLineLengthSquared;
-
-				t = std::max(0.0f, std::min(1.0f, t));
-
-				const float closestX = screen0.x + t * deltaX;
-				const float closestY = screen0.y + t * deltaY;
-				const float dx = pixelCenterX - closestX;
-				const float dy = pixelCenterY - closestY;
-				const float distSquared = dx * dx + dy * dy;
-
-				if (distSquared > halfWidthSquared)
-				{
-					continue;
-				}
-
-				const float depth = depth0 * (1.0f - t) + depth1 * t;
-
-				if (depth < 0.0f || depth > 1.0f)
-				{
-					continue;
-				}
-
-				if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x]))
-				{
-					continue;
-				}
-
-				const glm::vec4 color = finalColor0 * (1.0f - t) + finalColor1 * t;
-
-				if (!AlphaTestPasses(color.a))
-				{
-					continue;
-				}
-
-				if (needsPerPixelWrite)
-				{
-					colorRow[x] = BlendAndMaskScalar(color, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
-				}
-				else
-				{
-					colorRow[x] = ObsidianGL::Graphics::PackColor(color);
-				}
+				colorRow[x] = BlendAndMaskScalar(color, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
 
 				if (depthWrite && depthRow)
 				{
@@ -2370,254 +1491,257 @@ namespace
 		}
 	}
 
-	void RasterizeTriangleWireframe(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void RasterizeLine(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const float* p_varying0, const float* p_varying1, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
-		RasterizeLine(p_clipPosition0, p_clipPosition1, p_color0, p_color1, p_textureCoordinate0, p_textureCoordinate1);
-		RasterizeLine(p_clipPosition1, p_clipPosition2, p_color1, p_color2, p_textureCoordinate1, p_textureCoordinate2);
-		RasterizeLine(p_clipPosition2, p_clipPosition0, p_color2, p_color0, p_textureCoordinate2, p_textureCoordinate0);
+		if (!currentRenderContext.CurrentColorBuffer)
+		{
+			return;
+		}
+
+		if (p_clipPosition0.w <= 0.0f || p_clipPosition1.w <= 0.0f)
+		{
+			return;
+		}
+
+		const float invW0 = 1.0f / p_clipPosition0.w;
+		const float invW1 = 1.0f / p_clipPosition1.w;
+
+		const glm::vec3 ndc0 = glm::vec3(p_clipPosition0) * invW0;
+		const glm::vec3 ndc1 = glm::vec3(p_clipPosition1) * invW1;
+
+		const float screenX0 = NdcToScreenX(ndc0.x);
+		const float screenY0 = NdcToScreenY(ndc0.y);
+		const float screenX1 = NdcToScreenX(ndc1.x);
+		const float screenY1 = NdcToScreenY(ndc1.y);
+
+		const float depth0 = ndc0.z * 0.5f + 0.5f;
+		const float depth1 = ndc1.z * 0.5f + 0.5f;
+
+		const bool depthTest = p_state.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		const bool depthWrite = p_state.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		const uint16_t depthFunc = p_state.DepthFunc;
+		const bool blendActive = p_state.BlendEnabled;
+		const uint16_t blendSource = p_state.BlendSource;
+		const uint16_t blendDestination = p_state.BlendDestination;
+		const ColorMask colorMask{ .R = p_state.ColorMaskR, .G = p_state.ColorMaskG, .B = p_state.ColorMaskB, .A = p_state.ColorMaskA };
+		const bool alphaTestActive = p_state.AlphaTestEnabled;
+		const uint16_t alphaFunc = p_state.AlphaFunc;
+		const float alphaReference = p_state.AlphaRef;
+
+		const ObsidianGL::Shading::Shader* shader = p_state.Shader;
+
+		if (!shader || !shader->FragmentScalar)
+		{
+			return;
+		}
+
+		const uint32_t varyingCount = shader->VaryingFloatCount;
+
+		const float deltaX = screenX1 - screenX0;
+		const float deltaY = screenY1 - screenY0;
+		const float steps = std::max(std::abs(deltaX), std::abs(deltaY));
+
+		if (steps < 1.0f)
+		{
+			RasterizePoint(p_clipPosition0, p_varying0, p_state, p_clipBounds);
+
+			return;
+		}
+
+		const int32_t stepCount = static_cast<int32_t>(steps);
+
+		float interpolated[OGL_MAX_VARYING_FLOATS];
+
+		for (int32_t i = 0; i <= stepCount; ++i)
+		{
+			const float t = static_cast<float>(i) / steps;
+
+			const int32_t x = static_cast<int32_t>(screenX0 + deltaX * t);
+			const int32_t y = static_cast<int32_t>(screenY0 + deltaY * t);
+
+			if (x < p_clipBounds.MinX || x > p_clipBounds.MaxX || y < p_clipBounds.MinY || y > p_clipBounds.MaxY)
+			{
+				continue;
+			}
+
+			const float depth = depth0 + (depth1 - depth0) * t;
+
+			if (depth < 0.0f || depth > 1.0f)
+			{
+				continue;
+			}
+
+			Depth* depthRow = (depthTest || depthWrite) ? currentRenderContext.CurrentDepthBuffer->GetRow(static_cast<uint32_t>(y)) : nullptr;
+
+			if (depthTest && depthRow && !DepthPassesScalar(depth, depthRow[x], depthFunc))
+			{
+				continue;
+			}
+
+			for (uint32_t k = 0; k < varyingCount; ++k)
+			{
+				interpolated[k] = p_varying0[k] + (p_varying1[k] - p_varying0[k]) * t;
+			}
+
+			glm::vec4 color = ShadeFragmentScalar(interpolated, p_state);
+
+			if (color.a < 0.0f)
+			{
+				continue;
+			}
+
+			if (alphaTestActive && !AlphaTestPasses(color.a, alphaFunc, alphaReference))
+			{
+				continue;
+			}
+
+			RGBA8* colorRow = currentRenderContext.CurrentColorBuffer->GetRow(static_cast<uint32_t>(y));
+
+			colorRow[x] = BlendAndMaskScalar(color, colorRow[x], blendActive, blendSource, blendDestination, colorMask);
+
+			if (depthWrite && depthRow)
+			{
+				depthRow[x] = depth;
+			}
+		}
 	}
 
-	void RasterizeTrianglePoints(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void RasterizeTriangleWireframe(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
 	{
-		RasterizePoint(p_clipPosition0, p_color0, p_textureCoordinate0, p_textureCoordinate1);
-		RasterizePoint(p_clipPosition1, p_color1, p_textureCoordinate1, p_textureCoordinate2);
-		RasterizePoint(p_clipPosition2, p_color2, p_textureCoordinate2, p_textureCoordinate0);
+		RasterizeLine(p_clipPosition0, p_clipPosition1, p_varying0, p_varying1, p_state, p_clipBounds);
+		RasterizeLine(p_clipPosition1, p_clipPosition2, p_varying1, p_varying2, p_state, p_clipBounds);
+		RasterizeLine(p_clipPosition2, p_clipPosition0, p_varying2, p_varying0, p_state, p_clipBounds);
+	}
+
+	void RasterizeTrianglePoints(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2, const ObsidianGL::Rasterization::RasterizationState& p_state, const ObsidianGL::Geometry::BoundingBox2D& p_clipBounds)
+	{
+		RasterizePoint(p_clipPosition0, p_varying0, p_state, p_clipBounds);
+		RasterizePoint(p_clipPosition1, p_varying1, p_state, p_clipBounds);
+		RasterizePoint(p_clipPosition2, p_varying2, p_state, p_clipBounds);
 	}
 
 	uint16_t DeterminePolygonMode(const glm::vec2& p_screen0, const glm::vec2& p_screen1, const glm::vec2& p_screen2)
 	{
 		const float area = (p_screen1.x - p_screen0.x) * (p_screen2.y - p_screen0.y) - (p_screen1.y - p_screen0.y) * (p_screen2.x - p_screen0.x);
 
-		const bool isFrontFacing = (GetFrontFace() == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
+		const bool isFrontFacing = (currentRenderContext.FrontFace == OGL_CCW) ? (area < 0.0f) : (area > 0.0f);
 
 		return isFrontFacing ? currentRenderContext.PolygonModeFront : currentRenderContext.PolygonModeBack;
 	}
 
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-	void BinTrianglePrimitive(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	uint32_t AppendPrimitiveVaryings(const float* const* p_sources, uint32_t p_vertexCount)
+	{
+		return AppendFrameVaryings(p_sources, p_vertexCount, currentVaryingFloatCount);
+	}
+
+	void BinTrianglePrimitive(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2)
 	{
 		const uint32_t frameBufferWidth = currentRenderContext.CurrentColorBuffer->Width;
 		const uint32_t frameBufferHeight = currentRenderContext.CurrentColorBuffer->Height;
 
-		auto BuildProgramContext = []()
-			{
-				ObsidianGL::Rasterization::Tiling::ProgramContext context;
+		ObsidianGL::Rasterization::TriangleSetup triangleSetup;
+		bool swapWinding = false;
 
-				if (currentProgram)
-				{
-					context.Uniforms = currentUniforms;
-					context.Varyings = currentVaryings;
-					context.ResolvedTextureCount = currentResolvedTextureCount;
-
-					if (currentResolvedTextures && currentResolvedTextureCount > 0)
-					{
-						std::memcpy(context.ResolvedTextures, currentResolvedTextures, currentResolvedTextureCount * sizeof(const ObsidianGL::Graphics::Texture*));
-					}
-				}
-
-				return context;
-			};
-
-		if (p_clipPosition0.w <= 0.0f || p_clipPosition1.w <= 0.0f || p_clipPosition2.w <= 0.0f)
+		if (!SetupTriangle(p_clipPosition0, p_clipPosition1, p_clipPosition2, currentRasterizationState, triangleSetup, swapWinding))
 		{
-			ObsidianGL::Rasterization::Tiling::BinnedPrimitive primitive;
-
-			primitive.Type = ObsidianGL::Rasterization::Tiling::EPrimitiveType::TRIANGLE;
-			primitive.ClipPos[0] = p_clipPosition0; primitive.ClipPos[1] = p_clipPosition1; primitive.ClipPos[2] = p_clipPosition2;
-			primitive.Color[0] = p_color0; primitive.Color[1] = p_color1; primitive.Color[2] = p_color2;
-			primitive.TexCoord[0] = p_textureCoordinate0; primitive.TexCoord[1] = p_textureCoordinate1; primitive.TexCoord[2] = p_textureCoordinate2;
-			primitive.MinX = 0; primitive.MinY = 0;
-			primitive.MaxX = static_cast<int32_t>(frameBufferWidth - 1); primitive.MaxY = static_cast<int32_t>(frameBufferHeight - 1);
-			primitive.Texture = GetActiveTexture();
-			primitive.DepthTest = (currentRenderContext.State & OGL_DEPTH_TEST) && currentRenderContext.CurrentDepthBuffer;
-			primitive.DepthWrite = (currentRenderContext.State & OGL_DEPTH_WRITE) && currentRenderContext.CurrentDepthBuffer;
-			primitive.BlendEnabled = (currentRenderContext.State & OGL_BLEND) != 0;
-			primitive.BlendSource = currentRenderContext.BlendSource;
-			primitive.BlendDestination = currentRenderContext.BlendDestination;
-			primitive.ColorMaskR = currentRenderContext.ColorMaskR;
-			primitive.ColorMaskG = currentRenderContext.ColorMaskG;
-			primitive.ColorMaskB = currentRenderContext.ColorMaskB;
-			primitive.ColorMaskA = currentRenderContext.ColorMaskA;
-			primitive.CullEnabled = (currentRenderContext.State & OGL_CULL_FACE) != 0;
-			primitive.CullFace = currentRenderContext.CullFace;
-			primitive.FrontFace = currentRenderContext.FrontFace;
-			primitive.DepthFunc = currentRenderContext.DepthFunc;
-			primitive.AlphaTestEnabled = (currentRenderContext.State & OGL_ALPHA_TEST) != 0;
-			primitive.AlphaFunc = currentRenderContext.AlphaFunc;
-			primitive.AlphaRef = currentRenderContext.AlphaRef;
-			primitive.ActiveProgram = currentProgram;
-			tileRasterizerInstance.BinPrimitive(primitive, BuildProgramContext());
-
 			return;
 		}
 
-		const float invW0 = 1.0f / p_clipPosition0.w;
-		const float invW1 = 1.0f / p_clipPosition1.w;
-		const float invW2 = 1.0f / p_clipPosition2.w;
+		const float* sources[3] = { p_varying0, swapWinding ? p_varying2 : p_varying1, swapWinding ? p_varying1 : p_varying2 };
+		const float scales[3] = { triangleSetup.InvW0, triangleSetup.InvW1, triangleSetup.InvW2 };
 
-		const float screen0X = NdcToScreenX(p_clipPosition0.x * invW0);
-		const float screen0Y = NdcToScreenY(p_clipPosition0.y * invW0);
-		const float screen1X = NdcToScreenX(p_clipPosition1.x * invW1);
-		const float screen1Y = NdcToScreenY(p_clipPosition1.y * invW1);
-		const float screen2X = NdcToScreenX(p_clipPosition2.x * invW2);
-		const float screen2Y = NdcToScreenY(p_clipPosition2.y * invW2);
+		// TODO: we store 3 full varying sets per triangle with zero vertex sharing, so a shared vertex gets duplicated once per triangle it touches, this bloats the pool a lot, rework
 
 		ObsidianGL::Rasterization::Tiling::BinnedPrimitive primitive;
 
 		primitive.Type = ObsidianGL::Rasterization::Tiling::EPrimitiveType::TRIANGLE;
-		primitive.ClipPos[0] = p_clipPosition0; primitive.ClipPos[1] = p_clipPosition1; primitive.ClipPos[2] = p_clipPosition2;
-		primitive.Color[0] = p_color0; primitive.Color[1] = p_color1; primitive.Color[2] = p_color2;
-		primitive.TexCoord[0] = p_textureCoordinate0; primitive.TexCoord[1] = p_textureCoordinate1; primitive.TexCoord[2] = p_textureCoordinate2;
-		primitive.MinX = std::max(0, static_cast<int32_t>(std::floor(std::min({ screen0X, screen1X, screen2X }))));
-		primitive.MinY = std::max(0, static_cast<int32_t>(std::floor(std::min({ screen0Y, screen1Y, screen2Y }))));
-		primitive.MaxX = std::min(static_cast<int32_t>(frameBufferWidth - 1), static_cast<int32_t>(std::ceil(std::max({ screen0X, screen1X, screen2X }))));
-		primitive.MaxY = std::min(static_cast<int32_t>(frameBufferHeight - 1), static_cast<int32_t>(std::ceil(std::max({ screen0Y, screen1Y, screen2Y }))));
-		primitive.Texture = GetActiveTexture();
-		primitive.DepthTest = (currentRenderContext.State & OGL_DEPTH_TEST) && currentRenderContext.CurrentDepthBuffer;
-		primitive.DepthWrite = (currentRenderContext.State & OGL_DEPTH_WRITE) && currentRenderContext.CurrentDepthBuffer;
-		primitive.BlendEnabled = (currentRenderContext.State & OGL_BLEND) != 0;
-		primitive.BlendSource = currentRenderContext.BlendSource;
-		primitive.BlendDestination = currentRenderContext.BlendDestination;
-		primitive.ColorMaskR = currentRenderContext.ColorMaskR;
-		primitive.ColorMaskG = currentRenderContext.ColorMaskG;
-		primitive.ColorMaskB = currentRenderContext.ColorMaskB;
-		primitive.ColorMaskA = currentRenderContext.ColorMaskA;
-		primitive.CullEnabled = (currentRenderContext.State & OGL_CULL_FACE) != 0;
-		primitive.CullFace = currentRenderContext.CullFace;
-		primitive.FrontFace = currentRenderContext.FrontFace;
-		primitive.DepthFunc = currentRenderContext.DepthFunc;
-		primitive.AlphaTestEnabled = (currentRenderContext.State & OGL_ALPHA_TEST) != 0;
-		primitive.AlphaFunc = currentRenderContext.AlphaFunc;
-		primitive.AlphaRef = currentRenderContext.AlphaRef;
-		primitive.ActiveProgram = currentProgram;
-		tileRasterizerInstance.BinPrimitive(primitive, BuildProgramContext());
+		primitive.VaryingOffset = AppendFrameVaryingsScaled(sources, scales, 3, currentVaryingFloatCount);
+		primitive.MinX = std::max(0, triangleSetup.Triangle.BoundingBox.MinX);
+		primitive.MinY = std::max(0, triangleSetup.Triangle.BoundingBox.MinY);
+		primitive.MaxX = std::min(static_cast<int32_t>(frameBufferWidth - 1), triangleSetup.Triangle.BoundingBox.MaxX);
+		primitive.MaxY = std::min(static_cast<int32_t>(frameBufferHeight - 1), triangleSetup.Triangle.BoundingBox.MaxY);
+		primitive.TriangleSetup = triangleSetup;
+		primitive.RasterizationState = currentRasterizationState;
+		EmitBinnedPrimitive(primitive);
 	}
 
-	void BinLinePrimitive(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1)
+	void BinLinePrimitive(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const float* p_varying0, const float* p_varying1)
 	{
+		if (p_clipPosition0.w <= 0.0f || p_clipPosition1.w <= 0.0f)
+		{
+			return;
+		}
+
 		const uint32_t frameBufferWidth = currentRenderContext.CurrentColorBuffer->Width;
 		const uint32_t frameBufferHeight = currentRenderContext.CurrentColorBuffer->Height;
 		const float lineHalf = currentRenderContext.LineWidth * 0.5f + 1.0f;
 
-		float screenMinX;
-		float screenMinY;
-		float screenMaxX;
-		float screenMaxY;
+		const float* sources[2] = { p_varying0, p_varying1 };
 
-		if (p_clipPosition0.w <= 0.0f || p_clipPosition1.w <= 0.0f)
-		{
-			screenMinX = 0; screenMinY = 0;
-			screenMaxX = static_cast<float>(frameBufferWidth - 1); screenMaxY = static_cast<float>(frameBufferHeight - 1);
-		}
-		else
-		{
-			const float screen0X = NdcToScreenX(p_clipPosition0.x / p_clipPosition0.w);
-			const float screen0Y = NdcToScreenY(p_clipPosition0.y / p_clipPosition0.w);
-			const float screen1X = NdcToScreenX(p_clipPosition1.x / p_clipPosition1.w);
-			const float screen1Y = NdcToScreenY(p_clipPosition1.y / p_clipPosition1.w);
+		const float screen0X = NdcToScreenX(p_clipPosition0.x / p_clipPosition0.w);
+		const float screen0Y = NdcToScreenY(p_clipPosition0.y / p_clipPosition0.w);
+		const float screen1X = NdcToScreenX(p_clipPosition1.x / p_clipPosition1.w);
+		const float screen1Y = NdcToScreenY(p_clipPosition1.y / p_clipPosition1.w);
 
-			screenMinX = std::min(screen0X, screen1X) - lineHalf;
-			screenMaxX = std::max(screen0X, screen1X) + lineHalf;
-			screenMinY = std::min(screen0Y, screen1Y) - lineHalf;
-			screenMaxY = std::max(screen0Y, screen1Y) + lineHalf;
-		}
+		const float screenMinX = std::min(screen0X, screen1X) - lineHalf;
+		const float screenMaxX = std::max(screen0X, screen1X) + lineHalf;
+		const float screenMinY = std::min(screen0Y, screen1Y) - lineHalf;
+		const float screenMaxY = std::max(screen0Y, screen1Y) + lineHalf;
 
 		ObsidianGL::Rasterization::Tiling::BinnedPrimitive primitive;
 
 		primitive.Type = ObsidianGL::Rasterization::Tiling::EPrimitiveType::LINE;
 		primitive.ClipPos[0] = p_clipPosition0; primitive.ClipPos[1] = p_clipPosition1;
-		primitive.Color[0] = p_color0; primitive.Color[1] = p_color1;
-		primitive.TexCoord[0] = p_textureCoordinate0; primitive.TexCoord[1] = p_textureCoordinate1;
+		primitive.VaryingOffset = AppendPrimitiveVaryings(sources, 2);
 		primitive.MinX = std::max(0, static_cast<int32_t>(std::floor(screenMinX)));
 		primitive.MinY = std::max(0, static_cast<int32_t>(std::floor(screenMinY)));
 		primitive.MaxX = std::min(static_cast<int32_t>(frameBufferWidth - 1), static_cast<int32_t>(std::ceil(screenMaxX)));
 		primitive.MaxY = std::min(static_cast<int32_t>(frameBufferHeight - 1), static_cast<int32_t>(std::ceil(screenMaxY)));
-		primitive.Texture = GetActiveTexture();
-		primitive.DepthTest = (currentRenderContext.State & OGL_DEPTH_TEST) && currentRenderContext.CurrentDepthBuffer;
-		primitive.DepthWrite = (currentRenderContext.State & OGL_DEPTH_WRITE) && currentRenderContext.CurrentDepthBuffer;
-		primitive.BlendEnabled = (currentRenderContext.State & OGL_BLEND) != 0;
-		primitive.BlendSource = currentRenderContext.BlendSource;
-		primitive.BlendDestination = currentRenderContext.BlendDestination;
-		primitive.ColorMaskR = currentRenderContext.ColorMaskR;
-		primitive.ColorMaskG = currentRenderContext.ColorMaskG;
-		primitive.ColorMaskB = currentRenderContext.ColorMaskB;
-		primitive.ColorMaskA = currentRenderContext.ColorMaskA;
-		primitive.CullEnabled = (currentRenderContext.State & OGL_CULL_FACE) != 0;
-		primitive.CullFace = currentRenderContext.CullFace;
-		primitive.FrontFace = currentRenderContext.FrontFace;
-		primitive.DepthFunc = currentRenderContext.DepthFunc;
-		primitive.AlphaTestEnabled = (currentRenderContext.State & OGL_ALPHA_TEST) != 0;
-		primitive.AlphaFunc = currentRenderContext.AlphaFunc;
-		primitive.AlphaRef = currentRenderContext.AlphaRef;
-		tileRasterizerInstance.BinPrimitive(primitive, ObsidianGL::Rasterization::Tiling::ProgramContext{});
+		primitive.RasterizationState = currentRasterizationState;
+		EmitBinnedPrimitive(primitive);
 	}
 
-	void BinPointPrimitive(const glm::vec4& p_clipPosition, const glm::vec4& p_color, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1)
+	void BinPointPrimitive(const glm::vec4& p_clipPosition, const float* p_varying)
 	{
+		if (p_clipPosition.w <= 0.0f)
+		{
+			return;
+		}
+
 		const uint32_t frameBufferWidth = currentRenderContext.CurrentColorBuffer->Width;
 		const uint32_t frameBufferHeight = currentRenderContext.CurrentColorBuffer->Height;
 		const float pointHalf = currentRenderContext.PointSize * 0.5f + 1.0f;
 
-		float screenMinX;
-		float screenMinY;
-		float screenMaxX;
-		float screenMaxY;
+		const float* sources[1] = { p_varying };
 
-		if (p_clipPosition.w <= 0.0f)
-		{
-			screenMinX = 0; screenMinY = 0;
-			screenMaxX = static_cast<float>(frameBufferWidth - 1); screenMaxY = static_cast<float>(frameBufferHeight - 1);
-		}
-		else
-		{
-			const float sx = NdcToScreenX(p_clipPosition.x / p_clipPosition.w);
-			const float sy = NdcToScreenY(p_clipPosition.y / p_clipPosition.w);
+		const float sx = NdcToScreenX(p_clipPosition.x / p_clipPosition.w);
+		const float sy = NdcToScreenY(p_clipPosition.y / p_clipPosition.w);
 
-			screenMinX = sx - pointHalf;
-			screenMaxX = sx + pointHalf;
-			screenMinY = sy - pointHalf;
-			screenMaxY = sy + pointHalf;
-		}
+		const float screenMinX = sx - pointHalf;
+		const float screenMaxX = sx + pointHalf;
+		const float screenMinY = sy - pointHalf;
+		const float screenMaxY = sy + pointHalf;
 
 		ObsidianGL::Rasterization::Tiling::BinnedPrimitive primitive;
 
 		primitive.Type = ObsidianGL::Rasterization::Tiling::EPrimitiveType::POINT;
 		primitive.ClipPos[0] = p_clipPosition;
-		primitive.Color[0] = p_color;
-		primitive.TexCoord[0] = p_textureCoordinate0; primitive.TexCoord[1] = p_textureCoordinate1;
+		primitive.VaryingOffset = AppendPrimitiveVaryings(sources, 1);
 		primitive.MinX = std::max(0, static_cast<int32_t>(std::floor(screenMinX)));
 		primitive.MinY = std::max(0, static_cast<int32_t>(std::floor(screenMinY)));
 		primitive.MaxX = std::min(static_cast<int32_t>(frameBufferWidth - 1), static_cast<int32_t>(std::ceil(screenMaxX)));
 		primitive.MaxY = std::min(static_cast<int32_t>(frameBufferHeight - 1), static_cast<int32_t>(std::ceil(screenMaxY)));
-		primitive.Texture = GetActiveTexture();
-		primitive.DepthTest = (currentRenderContext.State & OGL_DEPTH_TEST) && currentRenderContext.CurrentDepthBuffer;
-		primitive.DepthWrite = (currentRenderContext.State & OGL_DEPTH_WRITE) && currentRenderContext.CurrentDepthBuffer;
-		primitive.BlendEnabled = (currentRenderContext.State & OGL_BLEND) != 0;
-		primitive.BlendSource = currentRenderContext.BlendSource;
-		primitive.BlendDestination = currentRenderContext.BlendDestination;
-		primitive.ColorMaskR = currentRenderContext.ColorMaskR;
-		primitive.ColorMaskG = currentRenderContext.ColorMaskG;
-		primitive.ColorMaskB = currentRenderContext.ColorMaskB;
-		primitive.ColorMaskA = currentRenderContext.ColorMaskA;
-		primitive.CullEnabled = (currentRenderContext.State & OGL_CULL_FACE) != 0;
-		primitive.CullFace = currentRenderContext.CullFace;
-		primitive.FrontFace = currentRenderContext.FrontFace;
-		primitive.DepthFunc = currentRenderContext.DepthFunc;
-		primitive.AlphaTestEnabled = (currentRenderContext.State & OGL_ALPHA_TEST) != 0;
-		primitive.AlphaFunc = currentRenderContext.AlphaFunc;
-		primitive.AlphaRef = currentRenderContext.AlphaRef;
-		tileRasterizerInstance.BinPrimitive(primitive, ObsidianGL::Rasterization::Tiling::ProgramContext{});
+		primitive.RasterizationState = currentRasterizationState;
+		EmitBinnedPrimitive(primitive);
 	}
 #endif
 
-	void DispatchTriangle(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void DispatchTriangle(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2)
 	{
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
 		if (tileRasterizerInstance.Initialized)
 		{
-			const uint32_t frameBufferWidth = currentRenderContext.CurrentColorBuffer->Width;
-			const uint32_t frameBufferHeight = currentRenderContext.CurrentColorBuffer->Height;
-
 			uint16_t effectiveMode = OGL_FILL;
 
 			if (currentRenderContext.PolygonModeFront != OGL_FILL || currentRenderContext.PolygonModeBack != OGL_FILL)
@@ -2638,32 +1762,39 @@ namespace
 
 			if (effectiveMode == OGL_FILL)
 			{
-				BinTrianglePrimitive(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+				BinTrianglePrimitive(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2);
 
 				return;
 			}
 			else if (effectiveMode == OGL_LINE)
 			{
-				BinLinePrimitive(p_clipPosition0, p_clipPosition1, p_color0, p_color1, p_textureCoordinate0, p_textureCoordinate1);
-				BinLinePrimitive(p_clipPosition1, p_clipPosition2, p_color1, p_color2, p_textureCoordinate1, p_textureCoordinate2);
-				BinLinePrimitive(p_clipPosition2, p_clipPosition0, p_color2, p_color0, p_textureCoordinate2, p_textureCoordinate0);
+				BinLinePrimitive(p_clipPosition0, p_clipPosition1, p_varying0, p_varying1);
+				BinLinePrimitive(p_clipPosition1, p_clipPosition2, p_varying1, p_varying2);
+				BinLinePrimitive(p_clipPosition2, p_clipPosition0, p_varying2, p_varying0);
 
 				return;
 			}
 			else
 			{
-				BinPointPrimitive(p_clipPosition0, p_color0, p_textureCoordinate0, p_textureCoordinate1);
-				BinPointPrimitive(p_clipPosition1, p_color1, p_textureCoordinate1, p_textureCoordinate2);
-				BinPointPrimitive(p_clipPosition2, p_color2, p_textureCoordinate2, p_textureCoordinate0);
+				BinPointPrimitive(p_clipPosition0, p_varying0);
+				BinPointPrimitive(p_clipPosition1, p_varying1);
+				BinPointPrimitive(p_clipPosition2, p_varying2);
 
 				return;
 			}
 		}
 #endif
 
+		if (!currentRenderContext.CurrentColorBuffer)
+		{
+			return;
+		}
+
+		const ObsidianGL::Geometry::BoundingBox2D fullBounds = FullFrameBounds();
+
 		if (currentRenderContext.PolygonModeFront == OGL_FILL && currentRenderContext.PolygonModeBack == OGL_FILL)
 		{
-			RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 
 			return;
 		}
@@ -2677,23 +1808,20 @@ namespace
 			switch (currentRenderContext.PolygonModeFront)
 			{
 			case OGL_FILL:
-				RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+				RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 				break;
 
 			case OGL_LINE:
-				RasterizeTriangleWireframe(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+				RasterizeTriangleWireframe(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 				break;
 
 			case OGL_POINT:
-				RasterizeTrianglePoints(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+				RasterizeTrianglePoints(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 				break;
 			}
 
 			return;
 		}
-
-		const uint32_t screenWidth = currentRenderContext.CurrentColorBuffer->Width;
-		const uint32_t screenHeight = currentRenderContext.CurrentColorBuffer->Height;
 
 		const glm::vec2 screenVertex0(NdcToScreenX(p_clipPosition0.x / w0), NdcToScreenY(p_clipPosition0.y / w0));
 		const glm::vec2 screenVertex1(NdcToScreenX(p_clipPosition1.x / w1), NdcToScreenY(p_clipPosition1.y / w1));
@@ -2703,19 +1831,19 @@ namespace
 
 		if (mode == OGL_LINE)
 		{
-			RasterizeTriangleWireframe(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			RasterizeTriangleWireframe(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 		}
 		else if (mode == OGL_POINT)
 		{
-			RasterizeTrianglePoints(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			RasterizeTrianglePoints(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 		}
 		else
 		{
-			RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			RasterizeTriangle3D(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2, currentRasterizationState, fullBounds);
 		}
 	}
 
-	void ClipAndRasterizeTriangle(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const glm::vec4& p_color0, const glm::vec4& p_color1, const glm::vec4& p_color2, const glm::vec3& p_normal0, const glm::vec3& p_normal1, const glm::vec3& p_normal2, const glm::vec2& p_textureCoordinate0, const glm::vec2& p_textureCoordinate1, const glm::vec2& p_textureCoordinate2)
+	void ClipAndRasterizeTriangle(const glm::vec4& p_clipPosition0, const glm::vec4& p_clipPosition1, const glm::vec4& p_clipPosition2, const float* p_varying0, const float* p_varying1, const float* p_varying2)
 	{
 		uint8_t code0 = ObsidianGL::Geometry::Clipper::ComputeOutcode(p_clipPosition0);
 		uint8_t code1 = ObsidianGL::Geometry::Clipper::ComputeOutcode(p_clipPosition1);
@@ -2723,7 +1851,7 @@ namespace
 
 		if ((code0 | code1 | code2) == ObsidianGL::Geometry::Clipper::OUTCODE_INSIDE)
 		{
-			DispatchTriangle(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_color0, p_color1, p_color2, p_textureCoordinate0, p_textureCoordinate1, p_textureCoordinate2);
+			DispatchTriangle(p_clipPosition0, p_clipPosition1, p_clipPosition2, p_varying0, p_varying1, p_varying2);
 
 			return;
 		}
@@ -2733,28 +1861,24 @@ namespace
 			return;
 		}
 
+		const uint32_t varyingCount = currentVaryingFloatCount;
+
+		ObsidianGL::Geometry::Clipper::ActiveVaryingFloatCount = varyingCount;
+
 		ObsidianGL::Geometry::ClipVertex v0;
-		v0.Position = p_clipPosition0; v0.Color = p_color0; v0.Normal = p_normal0; v0.TexCoord = p_textureCoordinate0;
+		v0.Position = p_clipPosition0;
 
 		ObsidianGL::Geometry::ClipVertex v1;
-		v1.Position = p_clipPosition1; v1.Color = p_color1; v1.Normal = p_normal1; v1.TexCoord = p_textureCoordinate1;
+		v1.Position = p_clipPosition1;
 
 		ObsidianGL::Geometry::ClipVertex v2;
-		v2.Position = p_clipPosition2; v2.Color = p_color2; v2.Normal = p_normal2; v2.TexCoord = p_textureCoordinate2;
+		v2.Position = p_clipPosition2;
 
-		const bool hasProgram = (currentProgram != nullptr);
-		const uint8_t varyingCount = hasProgram ? currentProgram->GetVaryingCount() : 0;
-
-		ObsidianGL::Geometry::Clipper::ActiveVaryingCount = varyingCount;
-
-		if (hasProgram)
+		for (uint32_t s = 0; s < varyingCount; ++s)
 		{
-			for (uint8_t s = 0; s < varyingCount; ++s)
-			{
-				v0.Varyings[s] = currentVaryings.VertexData[0][s];
-				v1.Varyings[s] = currentVaryings.VertexData[1][s];
-				v2.Varyings[s] = currentVaryings.VertexData[2][s];
-			}
+			v0.Varyings[s] = p_varying0[s];
+			v1.Varyings[s] = p_varying1[s];
+			v2.Varyings[s] = p_varying2[s];
 		}
 
 		ObsidianGL::Geometry::ClipPolygon clippedPolygon;
@@ -2766,35 +1890,19 @@ namespace
 
 		for (uint8_t i = 1; i + 1 < clippedPolygon.VertexCount; ++i)
 		{
-			if (hasProgram)
-			{
-				const uint8_t varyingCount = currentProgram->GetVaryingCount();
-
-				for (uint8_t s = 0; s < varyingCount; ++s)
-				{
-					currentVaryings.VertexData[0][s] = clippedPolygon.Vertices[0].Varyings[s];
-					currentVaryings.VertexData[1][s] = clippedPolygon.Vertices[i].Varyings[s];
-					currentVaryings.VertexData[2][s] = clippedPolygon.Vertices[i + 1].Varyings[s];
-				}
-			}
-
 			DispatchTriangle(
 				clippedPolygon.Vertices[0].Position,
 				clippedPolygon.Vertices[i].Position,
 				clippedPolygon.Vertices[i + 1].Position,
-				clippedPolygon.Vertices[0].Color,
-				clippedPolygon.Vertices[i].Color,
-				clippedPolygon.Vertices[i + 1].Color,
-				clippedPolygon.Vertices[0].TexCoord,
-				clippedPolygon.Vertices[i].TexCoord,
-				clippedPolygon.Vertices[i + 1].TexCoord
+				clippedPolygon.Vertices[0].Varyings,
+				clippedPolygon.Vertices[i].Varyings,
+				clippedPolygon.Vertices[i + 1].Varyings
 			);
 		}
 	}
 
-	static std::vector<glm::vec4> clipPositions;
-
-	static const ObsidianGL::Graphics::Texture* resolvedTextures[OGL_MAX_TEXTURE_UNITS];
+	thread_local std::vector<glm::vec4> clipPositions;
+	thread_local std::vector<float> vertexVaryings;
 
 	void ProcessDrawCommand(const ObsidianGL::DrawCommand& p_command)
 	{
@@ -2835,6 +1943,13 @@ namespace
 		}
 
 		if (!vertices || vertexCount == 0)
+		{
+			return;
+		}
+
+		const ObsidianGL::Shading::Shader* shader = p_command.Shader;
+
+		if (!shader || !shader->Vertex)
 		{
 			return;
 		}
@@ -2882,7 +1997,6 @@ namespace
 		currentRenderContext.ColorMaskA = p_command.ColorMaskA;
 		currentRenderContext.PointSize = p_command.PointSize;
 		currentRenderContext.LineWidth = p_command.LineWidth;
-		currentRenderContext.BoundTextureId = p_command.Textures[0];
 
 		if (p_command.ViewportWidth > 0 && p_command.ViewportHeight > 0)
 		{
@@ -2892,25 +2006,18 @@ namespace
 			currentRenderContext.ViewportHeight = p_command.ViewportHeight;
 		}
 
-		uint8_t resolvedTextureCount = 0;
-
-		if (p_command.ActiveProgram)
+		if (!currentRenderContext.CurrentColorBuffer)
 		{
-			for (uint8_t i = 0; i < OGL_MAX_TEXTURE_UNITS; ++i)
-			{
-				if (p_command.Textures[i] > 0)
-				{
-					resolvedTextures[i] = textureManager.Get(p_command.Textures[i]);
-					resolvedTextureCount = i + 1;
-				}
-				else
-				{
-					resolvedTextures[i] = nullptr;
-				}
-			}
+			currentRenderContext.CurrentColorBuffer = savedColor;
+			currentRenderContext.CurrentDepthBuffer = savedDepth;
+
+			return;
 		}
 
-		static std::vector<ObsidianGL::PipelineVertex> indexedVertices;
+		thread_local std::vector<uint32_t> drawIndices;
+
+		const uint32_t* drawIndexData = nullptr;
+		size_t streamVertexCount = vertexCount;
 
 		if (p_command.IndexBuffer > 0 && p_command.IndexCount > 0)
 		{
@@ -2928,8 +2035,8 @@ namespace
 			const uint32_t maxIndex = indexBufferObject->Size / sizeof(uint32_t);
 			const uint32_t indexCount = std::min(p_command.IndexCount, maxIndex);
 
-			indexedVertices.clear();
-			indexedVertices.reserve(indexCount);
+			drawIndices.clear();
+			drawIndices.reserve(indexCount);
 
 			for (uint32_t i = 0; i < indexCount; ++i)
 			{
@@ -2937,14 +2044,14 @@ namespace
 
 				if (idx < vertexCount)
 				{
-					indexedVertices.push_back(vertices[idx]);
+					drawIndices.push_back(idx);
 				}
 			}
 
-			vertices = indexedVertices.data();
-			vertexCount = static_cast<uint32_t>(indexedVertices.size());
+			drawIndexData = drawIndices.data();
+			streamVertexCount = drawIndices.size();
 
-			if (vertexCount == 0)
+			if (streamVertexCount == 0)
 			{
 				currentRenderContext.CurrentColorBuffer = savedColor;
 				currentRenderContext.CurrentDepthBuffer = savedDepth;
@@ -2953,106 +2060,76 @@ namespace
 			}
 		}
 
+		const uint32_t varyingCount = shader->VaryingFloatCount;
+
 		clipPositions.clear();
-		clipPositions.reserve(vertexCount);
+		clipPositions.resize(vertexCount);
+		vertexVaryings.assign(static_cast<size_t>(vertexCount) * varyingCount, 0.0f);
 
-		static std::vector<glm::vec4> perVertextureVaryings;
-		const bool hasProgram = (p_command.ActiveProgram != nullptr);
-		const uint8_t varyingCount = hasProgram ? p_command.ActiveProgram->GetVaryingCount() : 0;
-
-		if (hasProgram)
+		for (uint32_t i = 0; i < vertexCount; ++i)
 		{
-			perVertextureVaryings.resize(vertexCount * varyingCount);
-
-			ObsidianGL::Programs::VaryingStorage tempVaryings = {};
-			ObsidianGL::Programs::ShaderContext context;
-
-			context.Varyings = &tempVaryings;
-			context.CurrentVertex = 0;
-			context.Textures = resolvedTextures;
-			context.TextureCount = resolvedTextureCount;
-
-			for (uint32_t i = 0; i < vertexCount; ++i)
-			{
-				context.CurrentVertex = 0;
-
-				glm::vec4 clipPosition = p_command.ActiveProgram->VertexShader(vertices[i], p_command.Uniforms, context);
-
-				clipPositions.push_back(clipPosition);
-
-				for (uint8_t s = 0; s < varyingCount; ++s)
-				{
-					perVertextureVaryings[i * varyingCount + s] = tempVaryings.VertexData[0][s];
-				}
-			}
+			clipPositions[i] = shader->Vertex(&vertices[i], p_command.Uniforms, p_command.UBO, vertexVaryings.data() + static_cast<size_t>(i) * varyingCount);
 		}
-		else
-		{
-			const glm::mat4 mvp = p_command.FixedFunctionState.ProjectionMatrix * p_command.FixedFunctionState.ModelViewMatrix;
 
-			for (uint32_t i = 0; i < vertexCount; ++i)
+		currentRasterizationState.Shader = shader;
+		currentRasterizationState.Uniforms = p_command.Uniforms;
+		currentRasterizationState.UBO = p_command.UBO;
+		currentRasterizationState.SSBO = p_command.SSBO;
+		currentRasterizationState.SSBOCount = p_command.SSBOCount;
+		currentRasterizationState.DepthTest = p_command.DepthTest && currentRenderContext.CurrentDepthBuffer;
+		currentRasterizationState.DepthWrite = p_command.DepthWrite && currentRenderContext.CurrentDepthBuffer;
+		currentRasterizationState.DepthFunc = p_command.DepthFunc;
+		currentRasterizationState.BlendEnabled = p_command.Blend;
+		currentRasterizationState.BlendSource = p_command.BlendSource;
+		currentRasterizationState.BlendDestination = p_command.BlendDestination;
+		currentRasterizationState.ColorMaskR = p_command.ColorMaskR;
+		currentRasterizationState.ColorMaskG = p_command.ColorMaskG;
+		currentRasterizationState.ColorMaskB = p_command.ColorMaskB;
+		currentRasterizationState.ColorMaskA = p_command.ColorMaskA;
+		currentRasterizationState.CullEnabled = p_command.CullEnabled;
+		currentRasterizationState.CullFace = p_command.CullFace;
+		currentRasterizationState.FrontFace = p_command.FrontFace;
+		currentRasterizationState.AlphaTestEnabled = p_command.AlphaTestEnabled;
+		currentRasterizationState.AlphaFunc = p_command.AlphaFunc;
+		currentRasterizationState.AlphaRef = p_command.AlphaRef;
+		currentVaryingFloatCount = varyingCount;
+
+#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
+		ClaimFrameSlots(static_cast<uint32_t>(streamVertexCount / 3) * 2 + 2, varyingCount);
+#endif
+
+		auto VaryingPointer = [&](size_t p_index)
 			{
-				clipPositions.push_back(mvp * glm::vec4(vertices[i].Position, 1.0f));
-			}
-		}
+				return vertexVaryings.data() + p_index * varyingCount;
+			};
 
 		auto ProcessTriangle = [&](size_t index0, size_t index1, size_t index2)
 			{
-				if (hasProgram)
-				{
-					currentVaryings = ObsidianGL::Programs::VaryingStorage{};
-
-					for (uint8_t s = 0; s < varyingCount; ++s)
-					{
-						currentVaryings.VertexData[0][s] = perVertextureVaryings[index0 * varyingCount + s];
-						currentVaryings.VertexData[1][s] = perVertextureVaryings[index1 * varyingCount + s];
-						currentVaryings.VertexData[2][s] = perVertextureVaryings[index2 * varyingCount + s];
-					}
-
-					currentProgram = p_command.ActiveProgram;
-					currentUniforms = &p_command.Uniforms;
-					currentResolvedTextures = resolvedTextures;
-					currentResolvedTextureCount = resolvedTextureCount;
-				}
-
 				ClipAndRasterizeTriangle(
 					clipPositions[index0], clipPositions[index1], clipPositions[index2],
-					vertices[index0].Color, vertices[index1].Color, vertices[index2].Color,
-					vertices[index0].Normal, vertices[index1].Normal, vertices[index2].Normal,
-					vertices[index0].TexCoord, vertices[index1].TexCoord, vertices[index2].TexCoord
-				);
+					VaryingPointer(index0), VaryingPointer(index1), VaryingPointer(index2));
 			};
 
 		auto ProcessLine = [&](size_t index0, size_t index1)
 			{
-				if (hasProgram)
-				{
-					currentProgram = p_command.ActiveProgram;
-					currentUniforms = &p_command.Uniforms;
-					currentResolvedTextures = resolvedTextures;
-					currentResolvedTextureCount = resolvedTextureCount;
-				}
-
 				ObsidianGL::Geometry::ClipVertex cv0;
 				cv0.Position = clipPositions[index0];
-				cv0.Color = vertices[index0].Color;
-				cv0.Normal = vertices[index0].Normal;
-				cv0.TexCoord = vertices[index0].TexCoord;
 
 				ObsidianGL::Geometry::ClipVertex cv1;
 				cv1.Position = clipPositions[index1];
-				cv1.Color = vertices[index1].Color;
-				cv1.Normal = vertices[index1].Normal;
-				cv1.TexCoord = vertices[index1].TexCoord;
 
-				const uint8_t savedVaryingCount = ObsidianGL::Geometry::Clipper::ActiveVaryingCount;
-				ObsidianGL::Geometry::Clipper::ActiveVaryingCount = 0;
+				const float* source0 = VaryingPointer(index0);
+				const float* source1 = VaryingPointer(index1);
 
-				const bool clipped = ObsidianGL::Geometry::Clipper::ClipLine(cv0, cv1);
+				for (uint32_t s = 0; s < varyingCount; ++s)
+				{
+					cv0.Varyings[s] = source0[s];
+					cv1.Varyings[s] = source1[s];
+				}
 
-				ObsidianGL::Geometry::Clipper::ActiveVaryingCount = savedVaryingCount;
+				ObsidianGL::Geometry::Clipper::ActiveVaryingFloatCount = varyingCount;
 
-				if (!clipped)
+				if (!ObsidianGL::Geometry::Clipper::ClipLine(cv0, cv1))
 				{
 					return;
 				}
@@ -3060,31 +2137,17 @@ namespace
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
 				if (tileRasterizerInstance.Initialized)
 				{
-					BinLinePrimitive(
-						cv0.Position, cv1.Position,
-						cv0.Color, cv1.Color,
-						cv0.TexCoord, cv1.TexCoord);
+					BinLinePrimitive(cv0.Position, cv1.Position, cv0.Varyings, cv1.Varyings);
 
 					return;
 				}
 #endif
 
-				RasterizeLine(
-					cv0.Position, cv1.Position,
-					cv0.Color, cv1.Color,
-					cv0.TexCoord, cv1.TexCoord);
+				RasterizeLine(cv0.Position, cv1.Position, cv0.Varyings, cv1.Varyings, currentRasterizationState, FullFrameBounds());
 			};
 
 		auto ProcessPoint = [&](size_t index0)
 			{
-				if (hasProgram)
-				{
-					currentProgram = p_command.ActiveProgram;
-					currentUniforms = &p_command.Uniforms;
-					currentResolvedTextures = resolvedTextures;
-					currentResolvedTextureCount = resolvedTextureCount;
-				}
-
 				if (!ObsidianGL::Geometry::Clipper::ClipPoint(clipPositions[index0]))
 				{
 					return;
@@ -3093,83 +2156,82 @@ namespace
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
 				if (tileRasterizerInstance.Initialized)
 				{
-					BinPointPrimitive(
-						clipPositions[index0], vertices[index0].Color,
-						vertices[index0].TexCoord, vertices[index0].TexCoord);
+					BinPointPrimitive(clipPositions[index0], VaryingPointer(index0));
 
 					return;
 				}
 #endif
 
-				RasterizePoint(
-					clipPositions[index0], vertices[index0].Color,
-					vertices[index0].TexCoord, vertices[index0].TexCoord);
+				RasterizePoint(clipPositions[index0], VaryingPointer(index0), currentRasterizationState, FullFrameBounds());
+			};
+
+		auto ResolveVertex = [&](size_t p_streamIndex)
+			{
+				return drawIndexData ? static_cast<size_t>(drawIndexData[p_streamIndex]) : p_streamIndex;
 			};
 
 		switch (p_command.Mode)
 		{
 		case OGL_TRIANGLES:
-			for (size_t i = 0; i + 2 < vertexCount; i += 3)
+			for (size_t i = 0; i + 2 < streamVertexCount; i += 3)
 			{
-				ProcessTriangle(i, i + 1, i + 2);
+				ProcessTriangle(ResolveVertex(i), ResolveVertex(i + 1), ResolveVertex(i + 2));
 			}
 			break;
 
 		case OGL_QUADS:
-			for (size_t i = 0; i + 3 < vertexCount; i += 4)
+			for (size_t i = 0; i + 3 < streamVertexCount; i += 4)
 			{
-				ProcessTriangle(i, i + 1, i + 2);
-				ProcessTriangle(i, i + 2, i + 3);
+				ProcessTriangle(ResolveVertex(i), ResolveVertex(i + 1), ResolveVertex(i + 2));
+				ProcessTriangle(ResolveVertex(i), ResolveVertex(i + 2), ResolveVertex(i + 3));
 			}
 			break;
 
 		case OGL_TRIANGLE_STRIP:
-			for (size_t i = 0; i + 2 < vertexCount; ++i)
+			for (size_t i = 0; i + 2 < streamVertexCount; ++i)
 			{
 				if (i % 2 == 0)
 				{
-					ProcessTriangle(i, i + 1, i + 2);
+					ProcessTriangle(ResolveVertex(i), ResolveVertex(i + 1), ResolveVertex(i + 2));
 				}
 				else
 				{
-					ProcessTriangle(i + 1, i, i + 2);
+					ProcessTriangle(ResolveVertex(i + 1), ResolveVertex(i), ResolveVertex(i + 2));
 				}
 			}
 			break;
 
 		case OGL_TRIANGLE_FAN:
-			for (size_t i = 1; i + 1 < vertexCount; ++i)
+			for (size_t i = 1; i + 1 < streamVertexCount; ++i)
 			{
-				ProcessTriangle(0, i, i + 1);
+				ProcessTriangle(ResolveVertex(0), ResolveVertex(i), ResolveVertex(i + 1));
 			}
 			break;
 
 		case OGL_LINES:
-			for (size_t i = 0; i + 1 < vertexCount; i += 2)
+			for (size_t i = 0; i + 1 < streamVertexCount; i += 2)
 			{
-				ProcessLine(i, i + 1);
+				ProcessLine(ResolveVertex(i), ResolveVertex(i + 1));
 			}
 			break;
 
 		case OGL_POINTS:
-			for (size_t i = 0; i < vertexCount; ++i)
+			for (size_t i = 0; i < streamVertexCount; ++i)
 			{
-				ProcessPoint(i);
+				ProcessPoint(ResolveVertex(i));
 			}
 			break;
 
 		default:
-			for (size_t i = 0; i + 2 < vertexCount; i += 3)
+			for (size_t i = 0; i + 2 < streamVertexCount; i += 3)
 			{
-				ProcessTriangle(i, i + 1, i + 2);
+				ProcessTriangle(ResolveVertex(i), ResolveVertex(i + 1), ResolveVertex(i + 2));
 			}
 			break;
 		}
 
-		currentProgram = nullptr;
-		currentUniforms = nullptr;
-		currentResolvedTextures = nullptr;
-		currentResolvedTextureCount = 0;
+		currentRasterizationState = {};
+		currentVaryingFloatCount = 0;
 
 		if (p_command.Target > 0)
 		{
@@ -3197,6 +2259,7 @@ namespace
 
 	void InternalClear(uint8_t p_flags)
 	{
+
 		if ((p_flags & OGL_COLOR_BUFFER_BIT) && currentRenderContext.CurrentColorBuffer)
 		{
 			currentRenderContext.CurrentColorBuffer->Clear();
@@ -3208,88 +2271,99 @@ namespace
 		}
 	}
 
-	void TileRasterizeCallback(const ObsidianGL::Rasterization::Tiling::BinnedPrimitive& p_primitive, const ObsidianGL::Rasterization::Tiling::ProgramContext* p_programContext, int32_t p_tileMinX, int32_t p_tileMinY, int32_t p_tileMaxX, int32_t p_tileMaxY)
+	void TileRasterizeCallback(uint32_t p_primitiveIndex, int32_t p_tileMinX, int32_t p_tileMinY, int32_t p_tileMaxX, int32_t p_tileMaxY)
 	{
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
-		tileClipActive = true;
-		tileClipMinX = p_tileMinX;
-		tileClipMinY = p_tileMinY;
-		tileClipMaxX = p_tileMaxX;
-		tileClipMaxY = p_tileMaxY;
+		const ObsidianGL::Rasterization::Tiling::BinnedPrimitive& primitive = framePrimitives[p_primitiveIndex];
+		const float* varyingBase = frameVaryingPool.data() + primitive.VaryingOffset;
 
-		tileTextureOverride = p_primitive.Texture;
-		tileDepthTestOverride = p_primitive.DepthTest;
-		tileDepthWriteOverride = p_primitive.DepthWrite;
-		tileBlendOverride = p_primitive.BlendEnabled;
-		tileBlendSourceOverride = p_primitive.BlendSource;
-		tileBlendDestinationOverride = p_primitive.BlendDestination;
-		tileColorMaskROverride = p_primitive.ColorMaskR;
-		tileColorMaskGOverride = p_primitive.ColorMaskG;
-		tileColorMaskBOverride = p_primitive.ColorMaskB;
-		tileColorMaskAOverride = p_primitive.ColorMaskA;
+		currentRenderContext.CurrentColorBuffer = frameRasterColorBuffer;
+		currentRenderContext.CurrentDepthBuffer = frameRasterDepthBuffer;
+		currentRenderContext.ViewportX = frameRasterViewportX;
+		currentRenderContext.ViewportY = frameRasterViewportY;
+		currentRenderContext.ViewportWidth = frameRasterViewportWidth;
+		currentRenderContext.ViewportHeight = frameRasterViewportHeight;
+		currentRenderContext.PointSize = frameRasterPointSize;
+		currentRenderContext.LineWidth = frameRasterLineWidth;
 
-		tileProgramOverride = p_primitive.ActiveProgram;
+		const ObsidianGL::Geometry::BoundingBox2D tileBounds{ p_tileMinX, p_tileMinY, p_tileMaxX, p_tileMaxY };
 
-		tileCullEnabledOverride = p_primitive.CullEnabled;
-		tileCullFaceOverride = p_primitive.CullFace;
-		tileFrontFaceOverride = p_primitive.FrontFace;
-		tileDepthFuncOverride = p_primitive.DepthFunc;
-		tileAlphaTestEnabledOverride = p_primitive.AlphaTestEnabled;
-		tileAlphaFuncOverride = p_primitive.AlphaFunc;
-		tileAlphaRefOverride = p_primitive.AlphaRef;
+		const uint32_t varyingCount = primitive.RasterizationState.Shader ? primitive.RasterizationState.Shader->VaryingFloatCount : 0;
 
-		if (p_programContext)
-		{
-			tileUniformsOverride = p_programContext->Uniforms;
-			tileVaryingsOverride = p_programContext->Varyings;
-			tileResolvedTexturesOverride = p_programContext->ResolvedTextures;
-			tileResolvedTextureCountOverride = p_programContext->ResolvedTextureCount;
-		}
-		else
-		{
-			tileUniformsOverride = nullptr;
-			tileResolvedTexturesOverride = nullptr;
-			tileResolvedTextureCountOverride = 0;
-		}
-
-		switch (p_primitive.Type)
+		switch (primitive.Type)
 		{
 		case ObsidianGL::Rasterization::Tiling::EPrimitiveType::TRIANGLE:
-			RasterizeTriangle3D(
-				p_primitive.ClipPos[0], p_primitive.ClipPos[1], p_primitive.ClipPos[2],
-				p_primitive.Color[0], p_primitive.Color[1], p_primitive.Color[2],
-				p_primitive.TexCoord[0], p_primitive.TexCoord[1], p_primitive.TexCoord[2]);
+			RasterizeTriangleSetup(
+				primitive.TriangleSetup,
+				varyingBase, varyingBase + varyingCount, varyingBase + 2 * varyingCount,
+				primitive.RasterizationState, tileBounds);
 			break;
 
 		case ObsidianGL::Rasterization::Tiling::EPrimitiveType::LINE:
 			RasterizeLine(
-				p_primitive.ClipPos[0], p_primitive.ClipPos[1],
-				p_primitive.Color[0], p_primitive.Color[1],
-				p_primitive.TexCoord[0], p_primitive.TexCoord[1]);
+				primitive.ClipPos[0], primitive.ClipPos[1],
+				varyingBase, varyingBase + varyingCount,
+				primitive.RasterizationState, tileBounds);
 			break;
 
 		case ObsidianGL::Rasterization::Tiling::EPrimitiveType::POINT:
 			RasterizePoint(
-				p_primitive.ClipPos[0], p_primitive.Color[0],
-				p_primitive.TexCoord[0], p_primitive.TexCoord[1]);
+				primitive.ClipPos[0], varyingBase,
+				primitive.RasterizationState, tileBounds);
 			break;
 		}
-
-		tileProgramOverride = nullptr;
-		tileUniformsOverride = nullptr;
-		tileResolvedTexturesOverride = nullptr;
-		tileResolvedTextureCountOverride = 0;
-		tileClipActive = false;
 #endif
 	}
+
+#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
+	void AssembleTileBins()
+	{
+		for (WorkerBin* bin : workerBins)
+		{
+			if (bin->ResetGeneration != frameGeneration)
+			{
+				continue;
+			}
+
+			for (const TileEntry& entry : bin->TileEntries)
+			{
+				tileRasterizerInstance.TileBins[entry.Tile].push_back(entry.Reference);
+			}
+		}
+
+		for (std::vector<ObsidianGL::Rasterization::Tiling::TileReference>& tileBin : tileRasterizerInstance.TileBins)
+		{
+			if (tileBin.size() > 1)
+			{
+				std::sort(tileBin.begin(), tileBin.end());
+			}
+		}
+	}
+#endif
 
 	void InternalEndFrame()
 	{
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
 		if (tileRasterizerInstance.Initialized && currentRenderContext.CurrentColorBuffer)
 		{
+			AssembleTileBins();
+
+			frameRasterColorBuffer = currentRenderContext.CurrentColorBuffer;
+			frameRasterDepthBuffer = currentRenderContext.CurrentDepthBuffer;
+			frameRasterViewportX = currentRenderContext.ViewportX;
+			frameRasterViewportY = currentRenderContext.ViewportY;
+			frameRasterViewportWidth = currentRenderContext.ViewportWidth;
+			frameRasterViewportHeight = currentRenderContext.ViewportHeight;
+			frameRasterPointSize = currentRenderContext.PointSize;
+			frameRasterLineWidth = currentRenderContext.LineWidth;
+
 			tileRasterizerInstance.Flush(&TileRasterizeCallback, currentRenderContext.CurrentColorBuffer);
 		}
+
+		framePrimitiveCount.store(0, std::memory_order_relaxed);
+		frameVaryingCount.store(0, std::memory_order_relaxed);
+		frameDrawIndex = 0;
+		++frameGeneration;
 #endif
 	}
 
@@ -3302,11 +2376,96 @@ namespace
 		currentRenderContext.CurrentColorBuffer = currentRenderContext.BackBuffer ? &currentRenderContext.BackBuffer->ColorBuffer : nullptr;
 		currentRenderContext.CurrentDepthBuffer = currentRenderContext.BackBuffer ? &currentRenderContext.BackBuffer->DepthBuffer : nullptr;
 	}
+
+	void FlushDrawBatch(const std::vector<const ObsidianGL::DrawCommand*>& p_batch)
+	{
+		if (p_batch.empty())
+		{
+			return;
+		}
+
+#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
+		if (!tileRasterizerInstance.Initialized || !currentRenderContext.CurrentColorBuffer)
+		{
+			return;
+		}
+
+		const uint32_t count = static_cast<uint32_t>(p_batch.size());
+
+		size_t blockPrimitives = 0;
+		size_t blockVaryingFloats = 0;
+
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const ObsidianGL::DrawCommand* command = p_batch[i];
+			const uint32_t streamVertices = command->IndexCount > 0 ? command->IndexCount : command->VertexCount;
+			// TODO: this over-reserves way too much (roughly 2x the real primitive count), need to rework
+			const uint32_t drawMaxPrimitives = (streamVertices / 3) * 2 + 2;
+
+			blockPrimitives += drawMaxPrimitives;
+
+			if (command->Shader)
+			{
+				blockVaryingFloats += static_cast<size_t>(drawMaxPrimitives) * 3 * command->Shader->VaryingFloatCount;
+			}
+		}
+
+		const size_t primitivesNeeded = static_cast<size_t>(framePrimitiveCount.load(std::memory_order_relaxed)) + blockPrimitives;
+		const size_t varyingsNeeded = static_cast<size_t>(frameVaryingCount.load(std::memory_order_relaxed)) + blockVaryingFloats;
+
+		// TODO: these pools only ever grow and never shrink, so they hold the worst-case scene forever, way too big need to rework
+		if (framePrimitives.size() < primitivesNeeded)
+		{
+			framePrimitives.resize(primitivesNeeded);
+		}
+
+		if (frameVaryingPool.size() < varyingsNeeded)
+		{
+			frameVaryingPool.resize(varyingsNeeded);
+		}
+
+		const uint32_t base = frameDrawIndex;
+		frameDrawIndex += count;
+
+		if (tileRasterizerInstance.Pool.GetThreadCount() > 0 && count > 1)
+		{
+			const RenderContext snapshot = currentRenderContext;
+
+			tileRasterizerInstance.Pool.ParallelFor(count, [&snapshot, &p_batch, base](uint32_t p_index)
+				{
+					currentRenderContext = snapshot;
+					currentDrawIndex = base + p_index;
+
+					AcquireThreadBin();
+					ProcessDrawCommand(*p_batch[p_index]);
+				});
+
+			currentRenderContext = snapshot;
+		}
+		else
+		{
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				currentDrawIndex = base + i;
+
+				AcquireThreadBin();
+				ProcessDrawCommand(*p_batch[i]);
+			}
+		}
+#else
+		for (const ObsidianGL::DrawCommand* command : p_batch)
+		{
+			ProcessDrawCommand(*command);
+		}
+#endif
+	}
 }
 
 void ObsidianGL::Dispatch(const DrawCommand& p_command)
 {
-	ProcessDrawCommand(p_command);
+	// TODO: allocating a whole vector just to pass one command is dumb, rework to avoid the per-call heap alloc
+	std::vector<const DrawCommand*> batch{ &p_command };
+	FlushDrawBatch(batch);
 }
 
 void ObsidianGL::Initialize(uint16_t p_width, uint16_t p_height)
@@ -3333,10 +2492,41 @@ void ObsidianGL::Initialize(uint16_t p_width, uint16_t p_height)
 #endif
 }
 
+void ObsidianGL::Resize(uint16_t p_width, uint16_t p_height)
+{
+	if (p_width == 0 || p_height == 0 || !currentRenderContext.BackBuffer || !currentRenderContext.FrontBuffer)
+	{
+		return;
+	}
+
+	currentRenderContext.BackBuffer->Resize(p_width, p_height);
+	currentRenderContext.FrontBuffer->Resize(p_width, p_height);
+
+	currentRenderContext.CurrentColorBuffer = &currentRenderContext.BackBuffer->ColorBuffer;
+	currentRenderContext.CurrentDepthBuffer = &currentRenderContext.BackBuffer->DepthBuffer;
+
+	currentRenderContext.ViewportX = 0;
+	currentRenderContext.ViewportY = 0;
+	currentRenderContext.ViewportWidth = p_width;
+	currentRenderContext.ViewportHeight = p_height;
+
+#ifdef OBSIDIAN_USE_TILE_RASTERIZATION
+	tileRasterizerInstance.Resize(p_width, p_height);
+#endif
+}
+
 void ObsidianGL::Shutdown()
 {
 #ifdef OBSIDIAN_USE_TILE_RASTERIZATION
 	tileRasterizerInstance.Destroy();
+
+	for (WorkerBin* bin : workerBins)
+	{
+		delete bin;
+	}
+
+	workerBins.clear();
+	currentBin = nullptr;
 #endif
 
 	delete currentRenderContext.BackBuffer;
@@ -3350,6 +2540,10 @@ void ObsidianGL::Shutdown()
 
 void ObsidianGL::Submit(const CommandBuffer& p_commandBuffer)
 {
+
+	static std::vector<const DrawCommand*> drawBatch;
+	drawBatch.clear();
+
 	for (const auto& record : p_commandBuffer.GetCommands())
 	{
 		switch (record.Type)
@@ -3364,14 +2558,17 @@ void ObsidianGL::Submit(const CommandBuffer& p_commandBuffer)
 
 		case ECommandType::DRAW_BUFFER:
 		case ECommandType::DRAW_INDEXED:
-			ProcessDrawCommand(record.Command);
+			drawBatch.push_back(&record.Command);
 			break;
 		}
 	}
+
+	FlushDrawBatch(drawBatch);
 }
 
 void ObsidianGL::Present()
 {
+
 	InternalSwapBuffers();
 }
 
@@ -3400,6 +2597,72 @@ ObsidianGL::BufferObject* ObsidianGL::GetBuffer(uint32_t p_buffer)
 	return bufferPool.Get(p_buffer);
 }
 
+void ObsidianGL::BindUniformBufferBase(uint32_t p_bindingPoint, uint32_t p_buffer)
+{
+	if (p_bindingPoint < MAX_UNIFORM_BINDINGS)
+	{
+		uniformBufferBindings[p_bindingPoint] = p_buffer;
+	}
+}
+
+bool ObsidianGL::GetUBOData(uint32_t p_bindingPoint, size_t p_offset, size_t p_size, void* p_data)
+{
+	if (p_bindingPoint >= MAX_UNIFORM_BINDINGS || !p_data)
+	{
+		return false;
+	}
+
+	BufferObject* buffer = bufferPool.Get(uniformBufferBindings[p_bindingPoint]);
+
+	if (!buffer || !buffer->Data || p_offset + p_size > buffer->Size)
+	{
+		return false;
+	}
+
+	std::memcpy(p_data, buffer->Data + p_offset, p_size);
+
+	return true;
+}
+
+void ObsidianGL::BindShaderStorageBufferBase(uint32_t p_bindingPoint, uint32_t p_buffer)
+{
+	if (p_bindingPoint < MAX_SHADER_STORAGE_BINDINGS)
+	{
+		shaderStorageBufferBindings[p_bindingPoint] = p_buffer;
+	}
+}
+
+bool ObsidianGL::GetSSBOData(uint32_t p_bindingPoint, size_t p_offset, size_t p_size, void* p_data)
+{
+	if (p_bindingPoint >= MAX_SHADER_STORAGE_BINDINGS || !p_data)
+	{
+		return false;
+	}
+
+	BufferObject* buffer = bufferPool.Get(shaderStorageBufferBindings[p_bindingPoint]);
+
+	if (!buffer || !buffer->Data || p_offset + p_size > buffer->Size)
+	{
+		return false;
+	}
+
+	std::memcpy(p_data, buffer->Data + p_offset, p_size);
+
+	return true;
+}
+
+size_t ObsidianGL::GetSSBOSize(uint32_t p_bindingPoint)
+{
+	if (p_bindingPoint >= MAX_SHADER_STORAGE_BINDINGS)
+	{
+		return 0;
+	}
+
+	BufferObject* buffer = bufferPool.Get(shaderStorageBufferBindings[p_bindingPoint]);
+
+	return buffer ? buffer->Size : 0;
+}
+
 uint32_t ObsidianGL::CreateTexture()
 {
 	return textureManager.Generate();
@@ -3412,6 +2675,16 @@ void ObsidianGL::SetTextureData(uint32_t p_texture, uint32_t p_width, uint32_t p
 	if (texture != nullptr && p_data)
 	{
 		texture->Upload(p_width, p_height, p_format, static_cast<const uint8_t*>(p_data));
+	}
+}
+
+void ObsidianGL::SetTextureFaceData(uint32_t p_texture, uint32_t p_face, uint32_t p_width, uint32_t p_height, uint16_t p_format, const void* p_data)
+{
+	Graphics::Texture* texture = textureManager.Get(p_texture);
+
+	if (texture != nullptr && p_data)
+	{
+		texture->UploadFace(p_face, p_width, p_height, p_format, static_cast<const uint8_t*>(p_data));
 	}
 }
 
@@ -3431,6 +2704,34 @@ void ObsidianGL::SetTextureParameter(uint32_t p_texture, uint16_t p_param, uint1
 	case OGL_TEXTURE_WRAP_S: texture->WrapS = p_value; break;
 	case OGL_TEXTURE_WRAP_T: texture->WrapT = p_value; break;
 	}
+}
+
+ObsidianGL::Shading::Sampler2D ObsidianGL::MakeSampler2D(uint32_t p_texture)
+{
+	ObsidianGL::Shading::Sampler2D sampler;
+
+	if (p_texture != 0)
+	{
+		const ObsidianGL::Graphics::Texture* texture = textureManager.Get(p_texture);
+
+		sampler.Texture = (texture && texture->Data) ? texture : nullptr;
+	}
+
+	return sampler;
+}
+
+ObsidianGL::Shading::SamplerCube ObsidianGL::MakeSamplerCube(uint32_t p_texture)
+{
+	ObsidianGL::Shading::SamplerCube sampler;
+
+	if (p_texture != 0)
+	{
+		const ObsidianGL::Graphics::Texture* texture = textureManager.Get(p_texture);
+
+		sampler.Texture = (texture && texture->FaceData[0]) ? texture : nullptr;
+	}
+
+	return sampler;
 }
 
 uint32_t ObsidianGL::CreateRenderTarget(uint32_t p_width, uint32_t p_height)

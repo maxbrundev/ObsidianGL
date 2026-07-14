@@ -3,21 +3,21 @@
 #include <cstdint>
 #include <memory>
 
-#include <OnyxEngine/RHI/IndexBuffer.h>
-#include <OnyxEngine/RHI/VertexArray.h>
-#include <OnyxEngine/RHI/VertexBuffer.h>
-#include <OnyxEngine/Resources/IMesh.h>
+#include <OnyxRendering/RHI/IndexBuffer.h>
+#include <OnyxRendering/RHI/VertexArray.h>
+#include <OnyxRendering/RHI/VertexBuffer.h>
+#include <OnyxRendering/Resources/IMesh.h>
 
 namespace Game::Core::Chunks
 {
-	struct ChunkDrawBatch : public OnyxEngine::Resources::IMesh
+	struct ChunkDrawBatch : public OnyxRendering::Resources::IMesh
 	{
 		uint32_t VertexCount = 0;
 		uint32_t IndexCount = 0;
 
-		std::unique_ptr<OnyxEngine::RHI::VertexBuffer> VertexBuffer;
-		std::unique_ptr<OnyxEngine::RHI::IndexBuffer> IndexBuffer;
-		std::unique_ptr<OnyxEngine::RHI::VertexArray> VertexArray;
+		std::unique_ptr<OnyxRendering::RHI::VertexBuffer> VertexBuffer;
+		std::unique_ptr<OnyxRendering::RHI::IndexBuffer> IndexBuffer;
+		std::unique_ptr<OnyxRendering::RHI::VertexArray> VertexArray;
 
 		void Bind() const override;
 		void Unbind() const override;

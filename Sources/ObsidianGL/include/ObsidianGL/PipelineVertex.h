@@ -12,5 +12,6 @@ namespace ObsidianGL
 		glm::vec4 Color;
 		glm::vec3 Normal;
 		glm::vec2 TexCoord;
+		glm::vec3 Tangent;
 	};
 }

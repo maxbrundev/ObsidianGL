@@ -2,13 +2,13 @@
 
 #include <vector>
 
-#include <OnyxEngine/Geometry/Vertex.h>
+#include <OnyxRendering/Geometry/Vertex.h>
 
 namespace Game::Core::Mesh
 {
 	struct ChunkMeshData
 	{
-		std::vector<OnyxEngine::Geometry::Vertex> OpaqueVertices;
-		std::vector<OnyxEngine::Geometry::Vertex> WaterVertices;
+		std::vector<OnyxRendering::Geometry::Vertex> OpaqueVertices;
+		std::vector<OnyxRendering::Geometry::Vertex> WaterVertices;
 	};
 }
