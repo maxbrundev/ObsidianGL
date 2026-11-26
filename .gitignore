@@ -108,3 +108,9 @@ Desktop.ini
 *.log
 *.tmp
 *~
+
+# =========================
+# Not build outputs
+# =========================
+!Dependencies/assimp/code/AssetLib/Obj/
+!Resources/**/*.obj

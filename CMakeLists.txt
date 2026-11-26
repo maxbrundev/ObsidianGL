@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
 
-project(Obsidian LANGUAGES CXX)
+project(Obsidian LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,6 @@ option(OBSIDIAN_USE_OPENGL "Use OpenGL GPU backend instead of ObsidianGL softwar
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
-set(CMAKE_SUPPRESS_REGENERATION true)
 set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMake")
 
 set(SDK_DIR ${CMAKE_BINARY_DIR})
@@ -59,14 +58,14 @@ if(OBSIDIAN_USE_AVX2)
     endif()
 endif()
 
-add_subdirectory(Sources/ObsidianGL ${CMAKE_SOURCE_DIR}/Sources/ObsidianGL)
-add_subdirectory(Sources/OnyxDebug ${CMAKE_SOURCE_DIR}/Sources/OnyxDebug)
-add_subdirectory(Sources/OnyxMaths ${CMAKE_SOURCE_DIR}/Sources/OnyxMaths)
-add_subdirectory(Sources/OnyxTools ${CMAKE_SOURCE_DIR}/Sources/OnyxTools)
-add_subdirectory(Sources/OnyxWindowing ${CMAKE_SOURCE_DIR}/Sources/OnyxWindowing)
-add_subdirectory(Sources/OnyxRendering ${CMAKE_SOURCE_DIR}/Sources/OnyxRendering)
-add_subdirectory(Sources/OnyxUI ${CMAKE_SOURCE_DIR}/Sources/OnyxUI)
-add_subdirectory(Sources/OnyxCore ${CMAKE_SOURCE_DIR}/Sources/OnyxCore)
-add_subdirectory(Sources/Game ${CMAKE_SOURCE_DIR}/Sources/Game)
+add_subdirectory(Sources/ObsidianGL)
+add_subdirectory(Sources/OnyxDebug)
+add_subdirectory(Sources/OnyxMaths)
+add_subdirectory(Sources/OnyxTools)
+add_subdirectory(Sources/OnyxWindowing)
+add_subdirectory(Sources/OnyxRendering)
+add_subdirectory(Sources/OnyxUI)
+add_subdirectory(Sources/OnyxCore)
+add_subdirectory(Sources/Game)
 
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT Game)
