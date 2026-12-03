@@ -55,6 +55,7 @@ namespace OnyxWindowing::Inputs
 		uint64_t m_mouseButtonPressedListener;
 		uint64_t m_mouseButtonReleasedListener;
 		uint64_t m_mouseMovedListener;
+		uint64_t m_mouseWheelListener;
 
 		std::unordered_map<EKey, EKeyState> m_keyEvents;
 		std::unordered_map<EMouseButton, EMouseButtonState> m_mouseButtonEvents;

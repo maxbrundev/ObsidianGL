@@ -9,7 +9,7 @@ OnyxWindowing::Inputs::InputManager::InputManager(Context::Device& p_device, Con
 	m_mouseButtonPressedListener = m_device.MouseButtonPressedEvent.AddListener(std::bind(&InputManager::OnMouseButtonPressed, this, std::placeholders::_1));
 	m_mouseButtonReleasedListener = m_device.MouseButtonReleasedEvent.AddListener(std::bind(&InputManager::OnMouseButtonReleased, this, std::placeholders::_1));
 	m_mouseMovedListener = m_device.MouseMovedEvent.AddListener(std::bind(&InputManager::OnMouseMoved, this, std::placeholders::_1));
-	m_device.MouseWheelEvent.AddListener(std::bind(&InputManager::OnMouseWheel, this, std::placeholders::_1));
+	m_mouseWheelListener = m_device.MouseWheelEvent.AddListener(std::bind(&InputManager::OnMouseWheel, this, std::placeholders::_1));
 }
 
 OnyxWindowing::Inputs::InputManager::~InputManager()
@@ -19,6 +19,7 @@ OnyxWindowing::Inputs::InputManager::~InputManager()
 	m_device.MouseButtonPressedEvent.RemoveListener(m_mouseButtonPressedListener);
 	m_device.MouseButtonReleasedEvent.RemoveListener(m_mouseButtonReleasedListener);
 	m_device.MouseMovedEvent.RemoveListener(m_mouseMovedListener);
+	m_device.MouseWheelEvent.RemoveListener(m_mouseWheelListener);
 }
 
 OnyxWindowing::Inputs::EKeyState OnyxWindowing::Inputs::InputManager::GetKeyState(EKey p_key) const
